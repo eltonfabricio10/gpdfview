@@ -1,4 +1,5 @@
 use gtk4::prelude::*;
+use glib::ControlFlow;
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -29,7 +30,6 @@ const THUMBNAIL_WINDOW_SIZE: i32 = 9;
 struct ThumbnailWindowState {
     start: Cell<i32>,
     path: RefCell<Option<PathBuf>>,
-    current_page: Cell<i32>,
 }
 
 #[derive(Clone)]
@@ -303,7 +303,7 @@ fn build_page_thumbnail_button(
                 })
                 .is_ok()
             {
-                gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
+                glib::timeout_add_local(Duration::from_millis(20), move || {
                     match receiver.try_recv() {
                         Ok(Ok(pixels)) => {
                             let bytes = pixels.pixels.len();
@@ -326,18 +326,18 @@ fn build_page_thumbnail_button(
                             } else {
                                 label_for_result.set_text("Miniatura indisponível");
                             }
-                            gtk4::glib::ControlFlow::Break
+                            ControlFlow::Break
                         }
                         Ok(Err(error)) => {
                             label_for_result.set_text("Miniatura indisponível");
                             label_for_result.set_tooltip_text(Some(&error));
-                            gtk4::glib::ControlFlow::Break
+                            ControlFlow::Break
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {
                             label_for_result.set_text("Miniatura indisponível");
-                            gtk4::glib::ControlFlow::Break
+                            ControlFlow::Break
                         }
-                        Err(mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                        Err(mpsc::TryRecvError::Empty) => ControlFlow::Continue,
                     }
                 });
             } else {
@@ -383,14 +383,16 @@ fn populate_pages_flow(
         let path_changed = *window != path;
         if path_changed {
             *window = path.clone();
-            thumbnail.window_state.start.set(
-                page_range_for_sidebar(page_count, current_page)
-                    .first()
-                    .copied()
-                    .unwrap_or(0),
-            );
         }
+        // Always recenter the thumbnail window on the current page so
+        // the clicked page is always visible.
         let max_start = (page_count - 1).max(0);
+        let centered = page_range_for_sidebar(page_count, current_page)
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, max_start);
+        thumbnail.window_state.start.set(centered);
         let start = thumbnail.window_state.start.get().clamp(0, max_start);
         thumbnail.window_state.start.set(start);
         start
@@ -448,72 +450,102 @@ fn populate_pages_flow(
     smooth_scroll_to_thumbnail(&pages_flow, start, current_page);
 }
 
+#[allow(deprecated)]
 fn smooth_scroll_to_thumbnail(
     pages_flow: &gtk4::FlowBox,
     start: i32,
     current_page: i32,
 ) {
-    // Children are added in page order: child N = page `start + N`
-    let target_index = (current_page - start) as u32;
-    let mut current = pages_flow.first_child();
-    let mut target_flow_child = None;
-    let mut index = 0u32;
-
-    while let Some(child) = current {
-        if index == target_index {
-            target_flow_child = child.downcast::<gtk4::FlowBoxChild>().ok();
-            break;
-        }
-        index += 1;
-        current = child.next_sibling();
+    unsafe {
+        pages_flow.set_data("smooth-scroll-start", start);
+        pages_flow.set_data("smooth-scroll-page", current_page);
+        pages_flow.set_data("smooth-scroll-pending", true);
     }
 
-    let Some(target_flow_child) = target_flow_child else {
-        return;
-    };
-
-    let Some(parent_widget) = target_flow_child.parent() else {
-        return;
-    };
-    let Ok(scrolled) = parent_widget
-        .clone()
-        .downcast::<gtk4::ScrolledWindow>()
-    else {
-        return;
-    };
-    let adjustment = scrolled.hadjustment();
-    if adjustment.value() >= adjustment.upper() - 1.0 {
-        return;
-    }
-
-    let child_x = f64::from(target_flow_child.allocation().x());
-    let target_value = (child_x - adjustment.value())
-        .clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
-
-    let start_value = adjustment.value();
-    let diff = target_value - start_value;
-    if diff.abs() < 1.0 {
-        return;
-    }
-
-    const ANIM_DURATION_MS: u32 = 250;
-    let anim_start = start_value;
-    let anim_target = target_value;
-    let adjustment_for_tick = adjustment.clone();
-    let start_time = Instant::now();
-
+    let pages_flow = pages_flow.downgrade();
+    let s = start;
+    let cp = current_page;
     glib::timeout_add_local(Duration::from_millis(16), move || {
-        let elapsed = start_time.elapsed().as_secs_f64() * 1000.0;
-        let progress = (elapsed / f64::from(ANIM_DURATION_MS)).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - progress).powi(3);
-        let value = anim_start + (anim_target - anim_start) * eased;
-        adjustment_for_tick.set_value(value);
-        if progress >= 1.0 {
-            adjustment_for_tick.set_value(anim_target);
-            gtk4::glib::ControlFlow::Break
-        } else {
-            gtk4::glib::ControlFlow::Continue
+        let Some(pages_flow) = pages_flow.upgrade() else {
+            return ControlFlow::Break;
+        };
+        let pending = unsafe {
+            pages_flow
+                .data::<bool>("smooth-scroll-pending")
+                .map(|p| *p.as_ptr())
+                .unwrap_or(false)
+        };
+        if pending {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
         }
+        unsafe { pages_flow.set_data("smooth-scroll-pending", true) };
+
+        let target_index = (cp - s) as u32;
+        let mut child = pages_flow.first_child();
+        let mut target_flow_child = None;
+        let mut idx = 0u32;
+        while let Some(c) = child {
+            if idx == target_index {
+                target_flow_child = c.downcast::<gtk4::FlowBoxChild>().ok();
+                break;
+            }
+            idx += 1;
+            child = c.next_sibling();
+        }
+        let Some(target_flow_child) = target_flow_child else {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+            return ControlFlow::Break;
+        };
+        let Some(parent_widget) = target_flow_child.parent() else {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+            return ControlFlow::Break;
+        };
+        let Ok(scrolled) = parent_widget
+            .clone()
+            .downcast::<gtk4::ScrolledWindow>()
+        else {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+            return ControlFlow::Break;
+        };
+        let adjustment = scrolled.hadjustment();
+
+        let child_x = f64::from(target_flow_child.allocation().x());
+        if child_x == 0.0 {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+            return ControlFlow::Continue;
+        }
+
+        let target_value = (child_x - adjustment.value())
+            .clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
+        let start_value = adjustment.value();
+        let diff = target_value - start_value;
+        if diff.abs() < 1.0 {
+            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+            return ControlFlow::Break;
+        }
+
+        const ANIM_DURATION_MS: u32 = 250;
+        let anim_start = start_value;
+        let anim_target = target_value;
+        let adj = adjustment.clone();
+        let t0 = Instant::now();
+        let weak = pages_flow.downgrade();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+            let progress = (elapsed / f64::from(ANIM_DURATION_MS)).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(3);
+            adj.set_value(anim_start + (anim_target - anim_start) * eased);
+            if progress >= 1.0 {
+                adj.set_value(anim_target);
+                if let Some(pf) = weak.upgrade() {
+                    unsafe { pf.set_data("smooth-scroll-pending", false) };
+                }
+                ControlFlow::Break
+            } else {
+                ControlFlow::Continue
+            }
+        });
+        ControlFlow::Break
     });
 }
 
@@ -570,9 +602,9 @@ fn populate_outline_list(
     }
 
     let weak_list = list.downgrade();
-    gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
+    glib::timeout_add_local(Duration::from_millis(20), move || {
         if generation.load(Ordering::Relaxed) != request_id {
-            return gtk4::glib::ControlFlow::Break;
+            return ControlFlow::Break;
         }
         match receiver.try_recv() {
             Ok(result) => {
@@ -582,7 +614,7 @@ fn populate_outline_list(
                     }
                     populate_outline_result(&list, &controller, result);
                 }
-                gtk4::glib::ControlFlow::Break
+                ControlFlow::Break
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 if let Some(list) = weak_list.upgrade() {
@@ -594,9 +626,9 @@ fn populate_outline_list(
                         "A leitura do sumário foi interrompida antes de terminar.",
                     );
                 }
-                gtk4::glib::ControlFlow::Break
+                ControlFlow::Break
             }
-            Err(mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Empty) => ControlFlow::Continue,
         }
     });
 }
@@ -879,16 +911,16 @@ fn populate_properties_list(
         return;
     }
 
-    gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
+    glib::timeout_add_local(Duration::from_millis(20), move || {
         if generation.load(Ordering::Acquire) != generation_id || weak_list.upgrade().is_none() {
-            return gtk4::glib::ControlFlow::Break;
+            return ControlFlow::Break;
         }
         match receiver.try_recv() {
             Ok(result) => {
                 if let Some(list) = weak_list.upgrade() {
                     populate_properties_result(&list, result);
                 }
-                gtk4::glib::ControlFlow::Break
+                ControlFlow::Break
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 if let Some(list) = weak_list.upgrade() {
@@ -897,9 +929,9 @@ fn populate_properties_list(
                         Err("A leitura foi interrompida antes de terminar.".to_string()),
                     );
                 }
-                gtk4::glib::ControlFlow::Break
+                ControlFlow::Break
             }
-            Err(mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Empty) => ControlFlow::Continue,
         }
     });
 }
@@ -1076,49 +1108,41 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     thumbnails_section.append(&pages_flow);
     sidebar.append(&thumbnails_section);
 
-    // Loop leve e adaptativo: rápido durante arraste, econômico quando estável.
+    // Debounced resize: only rebuild when thumbnail sizing actually changes.
     let resize_pages = pages_flow.clone();
     let resize_thumbnail = thumbnail_context.clone();
     let resize_manager = Rc::downgrade(&tab_manager);
-    let last_sidebar_width = Rc::new(Cell::new(0));
-    let observed_width = last_sidebar_width.clone();
-    let last_update_at = Rc::new(RefCell::new(Instant::now()));
-    let observed_update_at = last_update_at.clone();
-    gtk4::glib::timeout_add_local(Duration::from_millis(16), move || {
+    let last_button_width = Rc::new(Cell::new(0));
+    let last_rebuild_at = Rc::new(RefCell::new(Instant::now()));
+    let last_rebuild_ref = last_rebuild_at.clone();
+    glib::timeout_add_local(Duration::from_millis(80), move || {
         let Some(manager) = resize_manager.upgrade() else {
-            return gtk4::glib::ControlFlow::Break;
+            return ControlFlow::Break;
         };
         let Some(controller) = manager.borrow().active_controller() else {
-            return gtk4::glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         };
         if !resize_pages.is_visible() {
-            return gtk4::glib::ControlFlow::Continue;
+            return ControlFlow::Continue;
         }
 
         let current_width = sidebar_available_width(&resize_pages);
-        let previous_width = observed_width.get();
-        let delta = (current_width - previous_width).abs();
-        let elapsed = observed_update_at.borrow().elapsed();
-        let min_interval_ms = if delta >= 48 {
-            16
-        } else if delta >= 24 {
-            24
-        } else if delta >= 12 {
-            33
-        } else if delta >= 4 {
-            50
-        } else {
-            90
-        };
-
-        if previous_width == 0 || (delta >= 4 && elapsed >= Duration::from_millis(min_interval_ms))
-        {
-            observed_width.set(current_width);
-            *observed_update_at.borrow_mut() = Instant::now();
-            populate_pages_flow(&resize_pages, &controller, &resize_thumbnail);
+        if current_width <= 0 {
+            return ControlFlow::Continue;
         }
-
-        gtk4::glib::ControlFlow::Continue
+        let sizing = thumbnail_sizing_for_sidebar(current_width);
+        let prev_width = last_button_width.get();
+        let changed = sizing.button_width != prev_width;
+        if changed {
+            let now = Instant::now();
+            let gap = now - *last_rebuild_ref.borrow();
+            if gap >= Duration::from_millis(120) {
+                last_button_width.set(sizing.button_width);
+                *last_rebuild_ref.borrow_mut() = now;
+                populate_pages_flow(&resize_pages, &controller, &resize_thumbnail);
+            }
+        }
+        ControlFlow::Continue
     });
 
     let outline_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
