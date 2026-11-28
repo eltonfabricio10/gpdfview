@@ -195,7 +195,6 @@ fn build_page_thumbnail_button(
 ) -> gtk4::Button {
     let page_button = gtk4::Button::new();
     page_button.set_tooltip_text(Some(&format!("Ir para a página {}", page_index + 1)));
-    page_button.set_name(&format!("gpdfview-page-{page_index}"));
 
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     content.set_margin_start(4);
@@ -446,30 +445,26 @@ fn populate_pages_flow(
         page_button.set_size_request(sizing.button_width, -1);
         pages_flow.insert(&page_button, -1);
     }
-    smooth_scroll_to_thumbnail(&pages_flow, current_page);
+    smooth_scroll_to_thumbnail(&pages_flow, start, current_page);
 }
 
-fn page_index_from_thumbnail_button(button: &gtk4::Button) -> Option<i32> {
-    let name = button.name()?;
-    name.as_str()
-        .strip_prefix("gpdfview-page-")
-        .and_then(|suffix| suffix.parse::<i32>().ok())
-}
-
-fn smooth_scroll_to_thumbnail(pages_flow: &gtk4::FlowBox, target_page: i32) {
+fn smooth_scroll_to_thumbnail(
+    pages_flow: &gtk4::FlowBox,
+    start: i32,
+    current_page: i32,
+) {
+    // Children are added in page order: child N = page `start + N`
+    let target_index = (current_page - start) as u32;
     let mut current = pages_flow.first_child();
     let mut target_flow_child = None;
+    let mut index = 0u32;
 
     while let Some(child) = current {
-        if let Some(button) = child
-            .first_child()
-            .and_then(|w| w.downcast::<gtk4::Button>().ok())
-        {
-            if page_index_from_thumbnail_button(&button) == Some(target_page) {
-                target_flow_child = child.downcast::<gtk4::FlowBoxChild>().ok();
-                break;
-            }
+        if index == target_index {
+            target_flow_child = child.downcast::<gtk4::FlowBoxChild>().ok();
+            break;
         }
+        index += 1;
         current = child.next_sibling();
     }
 
@@ -491,14 +486,9 @@ fn smooth_scroll_to_thumbnail(pages_flow: &gtk4::FlowBox, target_page: i32) {
         return;
     }
 
-    // `allocation()` do FlowBoxChild é expresso no sistema de coordenadas do
-    // FlowBox (o pai), que é exatamente o que a antiga `translate_coordinates`
-    // devolvia — sem depender da API depreciada no GTK 4.12.
-    let child_allocation = target_flow_child.allocation();
-    let target_value = (f64::from(child_allocation.x()) - adjustment.value()).clamp(
-        adjustment.lower(),
-        adjustment.upper() - adjustment.page_size(),
-    );
+    let child_x = f64::from(target_flow_child.allocation().x());
+    let target_value = (child_x - adjustment.value())
+        .clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
 
     let start_value = adjustment.value();
     let diff = target_value - start_value;
@@ -507,26 +497,24 @@ fn smooth_scroll_to_thumbnail(pages_flow: &gtk4::FlowBox, target_page: i32) {
     }
 
     const ANIM_DURATION_MS: u32 = 250;
+    let anim_start = start_value;
+    let anim_target = target_value;
+    let adjustment_for_tick = adjustment.clone();
     let start_time = Instant::now();
-    let anim_start = Cell::new(start_value);
-    let anim_target = Cell::new(target_value);
-    let anim_adjustment = adjustment.clone();
 
-    let tick_callback = move |_clock, _frame_time| {
+    glib::timeout_add_local(Duration::from_millis(16), move || {
         let elapsed = start_time.elapsed().as_secs_f64() * 1000.0;
         let progress = (elapsed / f64::from(ANIM_DURATION_MS)).clamp(0.0, 1.0);
         let eased = 1.0 - (1.0 - progress).powi(3);
-        let value = anim_start.get() + (anim_target.get() - anim_start.get()) * eased;
-        anim_adjustment.set_value(value);
+        let value = anim_start + (anim_target - anim_start) * eased;
+        adjustment_for_tick.set_value(value);
         if progress >= 1.0 {
-            anim_adjustment.set_value(anim_target.get());
+            adjustment_for_tick.set_value(anim_target);
             gtk4::glib::ControlFlow::Break
         } else {
             gtk4::glib::ControlFlow::Continue
         }
-    };
-
-    pages_flow.add_tick_callback(tick_callback);
+    });
 }
 
 fn shift_thumbnail_window(
