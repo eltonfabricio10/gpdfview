@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk4 as gtk;
+use gtk4::glib::ControlFlow;
 use gtk4::cairo::ImageSurface;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -57,6 +58,65 @@ fn create_menu_button(label: &str) -> (gtk::MenuButton, gtk::Box) {
     menu_box.set_margin_end(6);
     menu_box.set_margin_top(6);
     menu_box.set_margin_bottom(6);
+
+    let popover = gtk::Popover::new();
+    popover.set_child(Some(&menu_box));
+    button.set_popover(Some(&popover));
+
+    (button, menu_box)
+}
+
+fn append_menu_item_with_icon<F>(
+    menu_box: &gtk::Box,
+    icon_name: &str,
+    label: &str,
+    on_click: F,
+) -> gtk::Button
+where
+    F: Fn() + 'static,
+{
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(4);
+    row.set_margin_bottom(4);
+    row.set_margin_start(6);
+    row.set_margin_end(6);
+
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(16);
+    let label_widget = gtk::Label::new(Some(label));
+    label_widget.set_xalign(0.0);
+    label_widget.set_hexpand(true);
+    row.append(&icon);
+    row.append(&label_widget);
+
+    let button = gtk::Button::new();
+    button.set_child(Some(&row));
+    button.set_has_frame(false);
+    button.connect_clicked(move |_| on_click());
+    menu_box.append(&button);
+    button
+}
+
+fn append_menu_separator(menu_box: &gtk::Box) {
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.set_margin_start(6);
+    sep.set_margin_end(6);
+    sep.set_margin_top(4);
+    sep.set_margin_bottom(4);
+    menu_box.append(&sep);
+}
+
+fn create_submenu_button(label: &str) -> (gtk::MenuButton, gtk::Box) {
+    let button = gtk::MenuButton::new();
+    button.set_label(label);
+    button.set_has_frame(false);
+    button.set_always_show_arrow(true);
+
+    let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    menu_box.set_margin_start(6);
+    menu_box.set_margin_end(6);
+    menu_box.set_margin_top(4);
+    menu_box.set_margin_bottom(4);
 
     let popover = gtk::Popover::new();
     popover.set_child(Some(&menu_box));
@@ -388,13 +448,33 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     });
     let menu_props_manager = tab_manager.clone();
     let menu_props_fallback = initial.clone();
-    let file_properties_item = append_menu_item(&file_menu_box, "Propriedades", move || {
-        dispatch_ui_command(
-            &active_controller(&menu_props_manager, &menu_props_fallback),
-            UiCommand::ShowDocumentProperties,
-            None,
-        );
-    });
+    let file_properties_item = append_menu_item_with_icon(
+        &file_menu_box,
+        "document-properties-symbolic",
+        "Propriedades",
+        move || {
+            dispatch_ui_command(
+                &active_controller(&menu_props_manager, &menu_props_fallback),
+                UiCommand::ShowDocumentProperties,
+                None,
+            );
+        },
+    );
+    append_menu_separator(&file_menu_box);
+    let file_close_manager = tab_manager.clone();
+    let file_close_fallback = initial.clone();
+    let file_close_item = append_menu_item_with_icon(
+        &file_menu_box,
+        "window-close-symbolic",
+        "Fechar documento",
+        move || {
+            dispatch_ui_command(
+                &active_controller(&file_close_manager, &file_close_fallback),
+                UiCommand::CloseActiveDocument,
+                None,
+            );
+        },
+    );
 
     let menu_search_manager = tab_manager.clone();
     let menu_search_fallback = initial.clone();
@@ -457,6 +537,22 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     history_back_item.set_sensitive(false);
     history_forward_item.set_sensitive(false);
 
+    append_menu_separator(&edit_menu_box);
+    let jump_page_manager = tab_manager.clone();
+    let jump_page_fallback = initial.clone();
+    let jump_page_item = append_menu_item_with_icon(
+        &edit_menu_box,
+        "go-jump-symbolic",
+        "Pular para página...",
+        move || {
+            dispatch_ui_command(
+                &active_controller(&jump_page_manager, &jump_page_fallback),
+                UiCommand::JumpToPage,
+                None,
+            );
+        },
+    );
+
     let menu_sidebar = sidebar.clone();
     let menu_sidebar_controller = initial.clone();
     let view_sidebar_item =
@@ -498,6 +594,120 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             dispatch_ui_command(
                 &active_controller(&view_presentation_manager, &view_presentation_fallback),
                 UiCommand::TogglePresentation,
+                None,
+            );
+        },
+    );
+    append_menu_separator(&view_menu_box);
+    let (layout_button, layout_menu_box) = create_submenu_button("Layout");
+    view_menu_box.append(&layout_button);
+    let layout_single_manager = tab_manager.clone();
+    let layout_single_fallback = initial.clone();
+    append_menu_item_with_icon(
+        &layout_menu_box,
+        "view-page-continuous-symbolic",
+        "Página única",
+        move || {
+            let mut state =
+                active_controller(&layout_single_manager, &layout_single_fallback)
+                    .state
+                    .borrow_mut();
+            state.layout_mode = crate::viewer_state::LayoutMode::SinglePage;
+            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
+                state.split_mode = crate::viewer_state::SplitViewMode::Off;
+                state.split_secondary_page_index = state.page_index;
+            }
+        },
+    );
+    let layout_cont_manager = tab_manager.clone();
+    let layout_cont_fallback = initial.clone();
+    append_menu_item_with_icon(
+        &layout_menu_box,
+        "view-pages-symbolic",
+        "Contínuo",
+        move || {
+            let mut state =
+                active_controller(&layout_cont_manager, &layout_cont_fallback)
+                    .state
+                    .borrow_mut();
+            state.layout_mode = crate::viewer_state::LayoutMode::Continuous;
+            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
+                state.split_mode = crate::viewer_state::SplitViewMode::Off;
+                state.split_secondary_page_index = state.page_index;
+            }
+        },
+    );
+    let layout_two_manager = tab_manager.clone();
+    let layout_two_fallback = initial.clone();
+    append_menu_item_with_icon(
+        &layout_menu_box,
+        "view-dual-symbolic",
+        "Duas páginas",
+        move || {
+            let mut state =
+                active_controller(&layout_two_manager, &layout_two_fallback)
+                    .state
+                    .borrow_mut();
+            state.layout_mode = crate::viewer_state::LayoutMode::TwoPage;
+            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
+                state.split_mode = crate::viewer_state::SplitViewMode::Off;
+                state.split_secondary_page_index = state.page_index;
+            }
+        },
+    );
+    append_menu_separator(&view_menu_box);
+    let (zoom_button, zoom_menu_box) = create_submenu_button("Zoom");
+    view_menu_box.append(&zoom_button);
+    let zoom_presets = [
+        (0.5, "50%"),
+        (0.75, "75%"),
+        (1.0, "100%"),
+        (1.25, "125%"),
+        (1.5, "150%"),
+        (2.0, "200%"),
+        (3.0, "300%"),
+    ];
+    for (scale, label) in zoom_presets {
+        let manager = tab_manager.clone();
+        let fallback = initial.clone();
+        append_menu_item_with_icon(
+            &zoom_menu_box,
+            "zoom-in-symbolic",
+            label,
+            move || {
+                dispatch_ui_command(
+                    &active_controller(&manager, &fallback),
+                    UiCommand::ZoomPreset(scale),
+                    None,
+                );
+            },
+        );
+    }
+    append_menu_separator(&zoom_menu_box);
+    let fit_w_manager = tab_manager.clone();
+    let fit_w_fallback = initial.clone();
+    append_menu_item_with_icon(
+        &zoom_menu_box,
+        "zoom-fit-best-symbolic",
+        "Ajustar à largura",
+        move || {
+            dispatch_ui_command(
+                &active_controller(&fit_w_manager, &fit_w_fallback),
+                UiCommand::FitWidth,
+                None,
+            );
+        },
+    );
+    let fit_p_manager = tab_manager.clone();
+    let fit_p_fallback = initial.clone();
+    append_menu_item_with_icon(
+        &zoom_menu_box,
+        "zoom-fit-best-symbolic",
+        "Ajustar à página",
+        move || {
+            dispatch_ui_command(
+                &active_controller(&fit_p_manager, &fit_p_fallback),
+                UiCommand::FitPage,
                 None,
             );
         },
@@ -670,11 +880,13 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         help_settings_item,
         help_about_item,
     ];
-    let doc_sensitive_items = Rc::new(vec![
+    let _doc_sensitive_refs = [
         file_print_item,
         file_properties_item,
+        file_close_item,
         history_back_item.clone(),
         history_forward_item.clone(),
+        jump_page_item,
         view_presentation_item,
         view_split_horizontal_item,
         view_split_vertical_item,
@@ -682,7 +894,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         view_sync_split_item,
         bookmarks_toggle_item,
         page_bookmark_toggle_item,
-    ]);
+    ];
     let active_toolbar_host = toolbar_host.clone();
     let active_search_host = search_host.clone();
     let observed_history_controllers =
@@ -714,7 +926,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             active_search_host.append(&controller.search_bar);
             active_search_host.set_visible(controller.search_bar.is_visible());
             let has_document = controller.state.borrow().path.is_some();
-            for item in doc_sensitive_items.iter() {
+            for item in _doc_sensitive_refs.iter() {
                 item.set_sensitive(has_document);
             }
             let controller_id = Rc::as_ptr(&controller.state) as usize;
@@ -1606,12 +1818,12 @@ pub(crate) fn create_document_controller(
     });
 
     let poll_controller = Rc::downgrade(&controller);
-    glib::timeout_add_local(Duration::from_millis(16), move || {
+    gtk4::glib::timeout_add_local(Duration::from_millis(16), move || {
         if let Some(poll_controller) = poll_controller.upgrade() {
             poll_controller.poll();
-            glib::ControlFlow::Continue
+            ControlFlow::Continue
         } else {
-            glib::ControlFlow::Break
+            ControlFlow::Break
         }
     });
 

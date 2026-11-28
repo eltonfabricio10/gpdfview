@@ -1,8 +1,11 @@
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gtk4::prelude::*;
 
 use crate::app::ViewerController;
 use crate::session::{toggle_bookmark_page, toggle_favorite_document};
-use crate::viewer_state::SplitViewMode;
+use crate::viewer_state::{DEFAULT_ZOOM, SplitViewMode};
 
 pub(crate) enum UiCommand {
     FocusSearch,
@@ -18,6 +21,13 @@ pub(crate) enum UiCommand {
     CloseSplitView,
     ToggleSplitSync,
     ShowDocumentProperties,
+    ZoomPreset(f64),
+    FitWidth,
+    FitPage,
+    CycleLayoutMode,
+    CloseActiveDocument,
+    RestoreClosedTab,
+    JumpToPage,
 }
 
 pub(crate) fn dispatch_ui_command(
@@ -145,5 +155,159 @@ pub(crate) fn dispatch_ui_command(
         UiCommand::ShowDocumentProperties => {
             controller.show_document_properties();
         }
+        UiCommand::ZoomPreset(scale) => {
+            crate::navigation::set_zoom(controller, scale);
+        }
+        UiCommand::FitWidth => {
+            crate::navigation::fit_width(controller);
+        }
+        UiCommand::FitPage => {
+            crate::navigation::fit_page(controller);
+        }
+        UiCommand::CycleLayoutMode => {
+            cycle_layout_mode(controller);
+        }
+        UiCommand::CloseActiveDocument => {
+            close_active_document(controller);
+        }
+        UiCommand::RestoreClosedTab => {
+            restore_closed_tab(controller);
+        }
+        UiCommand::JumpToPage => {
+            show_jump_to_page_dialog(controller);
+        }
     }
+}
+
+fn cycle_layout_mode(controller: &ViewerController) {
+    let path = controller.state.borrow().path.clone();
+    if path.is_none() {
+        controller
+            .status
+            .set_text("Abra um documento para mudar o layout.");
+        return;
+    }
+    let next_mode = controller.state.borrow().layout_mode.next();
+    {
+        let mut state = controller.state.borrow_mut();
+        state.layout_mode = next_mode;
+        if state.split_mode != crate::viewer_state::SplitViewMode::Off {
+            state.split_mode = crate::viewer_state::SplitViewMode::Off;
+            state.split_secondary_page_index = state.page_index;
+        }
+    }
+    update_layout_label(controller);
+    crate::rendering::update_canvas_size(controller);
+    controller.area.queue_draw();
+}
+
+fn update_layout_label(controller: &ViewerController) {
+    let label = controller.state.borrow().layout_mode.as_str();
+    let text = match label {
+        "single" => "Página única",
+        "continuous" => "Contínuo",
+        "two-page" => "Duas páginas",
+        _ => "Página única",
+    };
+    controller.layout_toggle.set_text(text);
+}
+
+fn close_active_document(controller: &ViewerController) {
+    let Some(path) = controller.state.borrow().path.clone() else {
+        return;
+    };
+    let mut state = controller.state.borrow_mut();
+    state.page_index = 0;
+    state.page_count = 0;
+    state.path = None;
+    state.scale = DEFAULT_ZOOM;
+    state.rotation = 0;
+    state.page_width_points = 0.0;
+    state.page_height_points = 0.0;
+    state.search_query.clear();
+    state.search_results.clear();
+    state.search_highlights.clear();
+    state.layout_mode = crate::viewer_state::LayoutMode::default();
+    state.split_mode = crate::viewer_state::SplitViewMode::Off;
+    drop(state);
+    *controller.surface.borrow_mut() = None;
+    update_layout_label(controller);
+    crate::rendering::update_canvas_size(controller);
+    controller.area.queue_draw();
+    controller.status.set_text("Documento fechado.");
+}
+
+fn restore_closed_tab(controller: &ViewerController) {
+    let Some(tab_manager) = controller.tab_manager.upgrade() else {
+        controller
+            .status
+            .set_text("Gerenciador de abas indisponível.");
+        return;
+    };
+    let Some(path) = tab_manager.borrow().restore_last_closed_path() else {
+        controller
+            .status
+            .set_text("Não há aba fechada para restaurar.");
+        return;
+    };
+    controller.open_document(path);
+}
+
+fn show_jump_to_page_dialog(controller: &ViewerController) {
+    let page_count = controller.state.borrow().page_count;
+    if page_count <= 0 {
+        controller
+            .status
+            .set_text("Abra um documento para navegar para uma página.");
+        return;
+    }
+    let current = controller.state.borrow().page_index + 1;
+    let dialog = gtk::Dialog::builder()
+        .transient_for(&controller.window)
+        .modal(true)
+        .title("Pular para página")
+        .default_width(320)
+        .build();
+    dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+    dialog.add_button("Ir", gtk::ResponseType::Ok);
+
+    let content = dialog.content_area();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    box_.set_margin_top(16);
+    box_.set_margin_bottom(16);
+    box_.set_margin_start(16);
+    box_.set_margin_end(16);
+    let label = gtk::Label::new(Some(&format!(
+        "Informe o número da página (1 a {page_count}):"
+    )));
+    label.set_xalign(0.0);
+    box_.append(&label);
+    let spin = gtk::SpinButton::with_range(1.0, page_count as f64, 1.0);
+    spin.set_value(current as f64);
+    box_.append(&spin);
+    content.append(&box_);
+
+    let search_gen = controller.search_generation.clone();
+    let state = Rc::clone(&controller.state);
+    let area = controller.area.clone();
+    let scrolled = controller.scrolled.clone();
+    dialog.connect_response(move |d, _| {
+        if d.response() == gtk::ResponseType::Ok {
+            let page = spin.value() as i32 - 1;
+            let path_opt = { state.borrow().path.clone() };
+            if let Some(path) = path_opt {
+                crate::navigation::navigate_to_with_gen(
+                    search_gen.clone(),
+                    Rc::clone(&state),
+                    area.clone(),
+                    scrolled.clone(),
+                    path,
+                    page,
+                    true,
+                );
+            }
+        }
+        d.close();
+    });
+    dialog.show();
 }

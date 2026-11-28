@@ -105,6 +105,61 @@ pub(crate) fn navigate_to(controller: &ViewerController, page_index: i32) {
     navigate_to_with_history(controller, page_index, true);
 }
 
+pub(crate) fn navigate_to_with_gen(
+    search_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    state: Rc<RefCell<crate::viewer_state::ViewerState>>,
+    area: gtk::DrawingArea,
+    scrolled: gtk::ScrolledWindow,
+    path: std::path::PathBuf,
+    page_index: i32,
+    record_history: bool,
+) {
+    search_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (path, page_index, scale, rotation) = {
+        let mut s = state.borrow_mut();
+        if s.page_count == 0 {
+            return;
+        }
+        let current_scale = s.scale;
+        let current_rotation = s.rotation;
+        let target = page_index.clamp(0, s.page_count - 1);
+        if target != s.page_index && record_history {
+            let current_page = s.page_index;
+            if s.page_history.len() == 128 {
+                s.page_history.remove(0);
+            }
+            s.page_history.push(current_page);
+            s.forward_history.clear();
+        }
+        let render_context = crate::viewer_state::apply_render_request(
+            &mut s,
+            Some(path),
+            target,
+            current_scale,
+            current_rotation,
+        );
+        if s.split_sync && s.split_mode != crate::viewer_state::SplitViewMode::Off {
+            s.sync_split_view_to_primary();
+        }
+        match render_context {
+            Some((path, page_index, scale, rotation)) => (path, page_index, scale, rotation),
+            None => return,
+        }
+    };
+    area.queue_draw();
+    let layout_mode = { state.borrow().layout_mode };
+    let page_height_points = { state.borrow().page_height_points };
+    if layout_mode == crate::viewer_state::LayoutMode::Continuous && page_height_points > 0.0 {
+        let adjustment = scrolled.vadjustment();
+        let target = crate::layout::continuous_page_top(page_index, page_height_points, scale);
+        let lower = adjustment.lower();
+        let upper = adjustment.upper();
+        let page_size = adjustment.page_size();
+        let max_value = (upper - page_size).max(lower);
+        adjustment.set_value(target.clamp(lower, max_value));
+    }
+}
+
 fn navigate_to_with_history(controller: &ViewerController, page_index: i32, record_history: bool) {
     let (path, page_index, scale, rotation) = {
         let mut state = controller.state.borrow_mut();

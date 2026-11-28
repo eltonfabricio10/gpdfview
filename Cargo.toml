@@ -6,7 +6,6 @@ edition = "2021"
 [dependencies]
 gtk4 = { version = "0.11", features = ["v4_10", "v4_12"] }
 libadwaita = "0.9"
-glib = "0.20"
 cairo = { package = "cairo-rs", version = "0.22", features = ["pdf"] }
 poppler-rs = "0.26"
 anyhow = "1"

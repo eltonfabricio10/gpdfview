@@ -1,5 +1,5 @@
 use gtk4::prelude::*;
-use glib::ControlFlow;
+use gtk4::glib::ControlFlow;
 use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -303,7 +303,7 @@ fn build_page_thumbnail_button(
                 })
                 .is_ok()
             {
-                glib::timeout_add_local(Duration::from_millis(20), move || {
+                gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
                     match receiver.try_recv() {
                         Ok(Ok(pixels)) => {
                             let bytes = pixels.pixels.len();
@@ -465,7 +465,7 @@ fn smooth_scroll_to_thumbnail(
     let pages_flow = pages_flow.downgrade();
     let s = start;
     let cp = current_page;
-    glib::timeout_add_local(Duration::from_millis(16), move || {
+    gtk4::glib::timeout_add_local(Duration::from_millis(16), move || {
         let Some(pages_flow) = pages_flow.upgrade() else {
             return ControlFlow::Break;
         };
@@ -530,7 +530,7 @@ fn smooth_scroll_to_thumbnail(
         let adj = adjustment.clone();
         let t0 = Instant::now();
         let weak = pages_flow.downgrade();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        gtk4::glib::timeout_add_local(Duration::from_millis(16), move || {
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
             let progress = (elapsed / f64::from(ANIM_DURATION_MS)).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - progress).powi(3);
@@ -602,7 +602,7 @@ fn populate_outline_list(
     }
 
     let weak_list = list.downgrade();
-    glib::timeout_add_local(Duration::from_millis(20), move || {
+    gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
         if generation.load(Ordering::Relaxed) != request_id {
             return ControlFlow::Break;
         }
@@ -911,7 +911,7 @@ fn populate_properties_list(
         return;
     }
 
-    glib::timeout_add_local(Duration::from_millis(20), move || {
+    gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
         if generation.load(Ordering::Acquire) != generation_id || weak_list.upgrade().is_none() {
             return ControlFlow::Break;
         }
@@ -1115,7 +1115,7 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     let last_button_width = Rc::new(Cell::new(0));
     let last_rebuild_at = Rc::new(RefCell::new(Instant::now()));
     let last_rebuild_ref = last_rebuild_at.clone();
-    glib::timeout_add_local(Duration::from_millis(80), move || {
+    gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
         let Some(manager) = resize_manager.upgrade() else {
             return ControlFlow::Break;
         };
