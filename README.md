@@ -5,7 +5,7 @@
 [![Language](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 [![GUI](https://img.shields.io/badge/UI-GTK4-blue)](https://www.gtk.org/)
 [![PDF engine](https://img.shields.io/badge/PDF-Poppler-green)](https://poppler.freedesktop.org/)
-[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
 `gpdfview` is a Linux PDF viewer inspired by the workflow and practical feature set of [qpdfview](https://launchpad.net/qpdfview). It reimplements the application layer in Rust and uses GTK4/libadwaita for its desktop interface and Poppler for PDF processing.
 
@@ -304,7 +304,7 @@ Run the gpdfview smoke benchmark from a graphical session:
 
 **Important measurement limitation:** the current script waits approximately one second and records whether the launched process remains alive. It does not instrument the moment the first page becomes visible, and its current RSS sampling is not a reliable measurement of the application's complete memory use. Its output must not be compared directly with qpdfview's recorded first-page timings. A proper benchmark should instrument the application process and the first rendered page in an active X11/Wayland session.
 
-The stored qpdfview baseline records roughly 329–333 ms and 113–117 MB RSS for the small reference PDFs. The current gpdfview smoke-test rows report a process-start status around one second, not an equivalent first-page measurement. These figures do **not** establish that either application is faster or more memory-efficient.
+No comparative numbers are published here. The stored baselines in `measurements/` were recorded with methods that do not measure the same thing (fixed sleep/kill sampling and process-start status), so they must not be treated as comparable performance results. See `BENCHMARK_REFERENCE.md` and `docs/PROJECT_AUDIT.md` (§7). A proper benchmark will be established before any comparison is published.
 
 ### Linux release archive
 
@@ -320,7 +320,7 @@ The script creates:
 dist/gpdfview-linux-x86_64.tar.gz
 ```
 
-The archive contains the release binary, `README.md` and `LICENSE`. The script currently targets the host architecture and is not a cross-compilation or AppImage/Flatpak packaging system.
+The archive contains the release binary, `README.md` and `LICENSE`. The archive is distributed under the terms of the GPL-2.0-or-later license (see [License](#license)); the source code accompanies or is offered alongside the binary. The script currently targets the host architecture and is not a cross-compilation or AppImage/Flatpak packaging system.
 
 ## Project structure
 
@@ -376,7 +376,11 @@ This directory is used for settings, recent documents, favorites, page bookmarks
 
 ## License
 
-The repository's top-level [`LICENSE`](LICENSE) file declares the project under the **MIT License**. Third-party libraries retain their own licenses and notices; review the relevant dependency terms when preparing redistributed binaries or source bundles.
+gpdfview is licensed under the **GNU General Public License, version 2 or later** (GPL-2.0-or-later). See the [`LICENSE`](LICENSE) file for the full text.
+
+Copyright (c) 2026 eltonff.
+
+The application links at runtime to the native **Poppler** library (through `poppler-rs` / Poppler GLib), which is distributed under GPL terms. Binaries are distributed under the GPL-2.0-or-later terms, with the source code accompanying or offered alongside the binary, as the license requires. Third-party libraries retain their own licenses and notices.
 
 qpdfview is an inspiration for the application's workflow and feature goals. The project should preserve appropriate attribution and must not copy source code or assets without satisfying their applicable license terms.
 

@@ -40,6 +40,10 @@ qpdfview:   /usr/sbin/qpdfview
 Status:     Instalado (versão não detectada via --version)
 ```
 
+> **Valores inválidos como comparação:** medidos com `sleep 0.3` fixo e
+> kill do processo — o "tempo" é o próprio sleep, não o tempo até a
+> primeira página. Conservados apenas como artefato histórico.
+
 ### Baseline capturada no ambiente atual
 
 Os valores abaixo foram registrados em execuções anteriores do ambiente de referência e são conservados como baseline para comparação com o protótipo em um desktop gráfico ativo.
@@ -49,6 +53,10 @@ Os valores abaixo foram registrados em execuções anteriores do ambiente de ref
 | small.pdf | 329 ms | 116.6 MB | abertura rápida e estável |
 | medium.pdf | 329 ms | 116.5 MB | ponto de referência para navegação moderada |
 | medium-long.pdf | 333 ms | 113.2 MB | documento extenso em execução estável |
+
+> **Valores inválidos como comparação:** linhas de smoke-test (processo
+> mantido vivo por timeout, RSS pré-GTK). Conservados apenas como
+> artefato histórico.
 
 ### Resultado do protótipo em smoke-test
 

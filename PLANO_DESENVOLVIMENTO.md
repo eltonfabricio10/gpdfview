@@ -1,3 +1,14 @@
+> **⚠️ Documento histórico — arquivado em 2026-12-06 (Fase 1).** Este
+> plano foi escrito antes da auditoria de 2026-11-03 e não reflete o
+> estado atual do programa: quase todos os blocos contradizem
+> `docs/FEATURE_PARITY.md` (ex.: menu bar "Pendente", diálogo de
+> configurações "Não existe", contador de página "1 / 1"), e a estimativa
+> de "20–25 horas" não se confirmou. Não use este arquivo como plano
+> vigente. A fonte da verdade sobre o que está implementado é
+> `docs/FEATURE_PARITY.md`; a sequência de trabalho vigente é
+> `docs/PLANO-MELHORIAS-2026-12-05.md`. O conteúdo original foi
+> preservado abaixo, sem alterações.
+
 # Plano de Desenvolvimento — gpdfview
 
 Objetivo: transformar o gpdfview em um leitor de PDF sólido e completo, chegando o mais próximo possível da experiência do qpdfview.
