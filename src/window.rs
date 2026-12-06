@@ -608,10 +608,8 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "view-page-continuous-symbolic",
         "Página única",
         move || {
-            let mut state =
-                active_controller(&layout_single_manager, &layout_single_fallback)
-                    .state
-                    .borrow_mut();
+            let controller = active_controller(&layout_single_manager, &layout_single_fallback);
+            let mut state = controller.state.borrow_mut();
             state.layout_mode = crate::viewer_state::LayoutMode::SinglePage;
             if state.split_mode != crate::viewer_state::SplitViewMode::Off {
                 state.split_mode = crate::viewer_state::SplitViewMode::Off;
@@ -626,10 +624,8 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "view-pages-symbolic",
         "Contínuo",
         move || {
-            let mut state =
-                active_controller(&layout_cont_manager, &layout_cont_fallback)
-                    .state
-                    .borrow_mut();
+            let controller = active_controller(&layout_cont_manager, &layout_cont_fallback);
+            let mut state = controller.state.borrow_mut();
             state.layout_mode = crate::viewer_state::LayoutMode::Continuous;
             if state.split_mode != crate::viewer_state::SplitViewMode::Off {
                 state.split_mode = crate::viewer_state::SplitViewMode::Off;
@@ -644,10 +640,8 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "view-dual-symbolic",
         "Duas páginas",
         move || {
-            let mut state =
-                active_controller(&layout_two_manager, &layout_two_fallback)
-                    .state
-                    .borrow_mut();
+            let controller = active_controller(&layout_two_manager, &layout_two_fallback);
+            let mut state = controller.state.borrow_mut();
             state.layout_mode = crate::viewer_state::LayoutMode::TwoPage;
             if state.split_mode != crate::viewer_state::SplitViewMode::Off {
                 state.split_mode = crate::viewer_state::SplitViewMode::Off;

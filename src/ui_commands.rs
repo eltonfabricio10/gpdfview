@@ -1,6 +1,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gtk4 as gtk;
 use gtk4::prelude::*;
 
 use crate::app::ViewerController;
@@ -209,7 +210,7 @@ fn update_layout_label(controller: &ViewerController) {
         "two-page" => "Duas páginas",
         _ => "Página única",
     };
-    controller.layout_toggle.set_text(text);
+    controller.layout_toggle.set_label(text);
 }
 
 fn close_active_document(controller: &ViewerController) {
@@ -291,8 +292,8 @@ fn show_jump_to_page_dialog(controller: &ViewerController) {
     let state = Rc::clone(&controller.state);
     let area = controller.area.clone();
     let scrolled = controller.scrolled.clone();
-    dialog.connect_response(move |d, _| {
-        if d.response() == gtk::ResponseType::Ok {
+    dialog.connect_response(move |d, response| {
+        if response == gtk::ResponseType::Ok {
             let page = spin.value() as i32 - 1;
             let path_opt = { state.borrow().path.clone() };
             if let Some(path) = path_opt {

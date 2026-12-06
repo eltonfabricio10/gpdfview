@@ -1,5 +1,8 @@
 use gtk4::gdk::ModifierType;
 use gtk4::prelude::*;
+use gtk4 as gtk;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::app::ViewerController;
 use crate::keyboard::KeyAction;
