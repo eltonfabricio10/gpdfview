@@ -7,7 +7,11 @@ use crate::navigation::{
     change_zoom, fit_page, fit_width, handle_key_action, navigate_to, rotate_page,
     toggle_presentation_mode,
 };
-use crate::printing::{PrintOptions, PrintOrientation, PrintService};
+use crate::printing::{
+    list_printers, paper_size_by_name, printer_duplex_options, render_print_preview,
+    Duplex, PageSet, PreviewImage, PrintColor, PrintOptions, PrintOrientation,
+    PrintScale, PrintService, SheetOrder, PAPER_A4, PAPER_SIZES,
+};
 use crate::rendering::{
     poll, present_page, request_render, schedule_prefetch, search_current_page,
 };
@@ -75,17 +79,30 @@ fn rotated_page_dimensions(width_points: f64, height_points: f64, rotation: i32)
     }
 }
 
+/// Normaliza o intervalo de páginas pedido no diálogo de impressão.
+///
+/// `mode` é "all", "current", "range", "even" ou "odd". Para "range",
+/// `custom_range` é o intervalo digitado pelo usuário (1-based, inclusivo)
+/// e é respeitado: fora dos limites ele é ajustado, e invertido ele é
+/// ordenado. Modos que não usam intervalo digitado ignoram `custom_range`.
 fn normalize_print_page_range(
     mode: &str,
     page_count: u32,
     current_page: u32,
+    custom_range: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     let total_pages = page_count.max(1);
     let current = current_page.clamp(1, total_pages);
     match mode {
         "all" => Some((1, total_pages)),
         "current" => Some((current, current)),
-        "range" => Some((1, total_pages)),
+        "range" => {
+            let (from, to) = custom_range?;
+            let from = from.clamp(1, total_pages);
+            let to = to.clamp(1, total_pages);
+            Some((from.min(to), from.max(to)))
+        }
+        "even" | "odd" => Some((1, total_pages)),
         _ => Some((1, total_pages)),
     }
 }
@@ -95,6 +112,15 @@ pub(crate) struct CachedPageMetadata {
     pub page_count: i32,
     pub page_width_points: f64,
     pub page_height_points: f64,
+}
+
+/// Page sizes of a document, delivered by the background loader thread.
+/// The `path` lets the poll loop ignore results of a document that was
+/// already closed or replaced.
+#[derive(Clone, Debug)]
+pub(crate) struct PageSizesResponse {
+    pub path: PathBuf,
+    pub sizes: Vec<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -141,6 +167,8 @@ pub(crate) struct ViewerController {
     pub(crate) search_progress_sender: mpsc::SyncSender<SearchProgress>,
     pub(crate) search_progress_receiver: Rc<RefCell<mpsc::Receiver<SearchProgress>>>,
     pub(crate) search_generation: Arc<AtomicU64>,
+    pub(crate) page_sizes_sender: mpsc::Sender<PageSizesResponse>,
+    pub(crate) page_sizes_receiver: Rc<RefCell<mpsc::Receiver<PageSizesResponse>>>,
 }
 
 impl ViewerController {
@@ -161,6 +189,8 @@ impl ViewerController {
         state.forward_history.clear();
         state.page_width_points = 0.0;
         state.page_height_points = 0.0;
+        state.page_sizes.clear();
+        state.cache_fingerprint = None;
         state.search_query.clear();
         state.search_results.clear();
         state.search_highlights.clear();
@@ -168,12 +198,17 @@ impl ViewerController {
         self.search_next_button.set_sensitive(false);
         state.pending_search_rect = None;
         drop(state);
+        // The render cache belongs to the closed document: drop every
+        // surface so a reopened file cannot show stale pages (B16).
+        self.cache.borrow_mut().clear();
+        self.page_metadata.borrow_mut().clear();
+        *self.surface.borrow_mut() = None;
         self.page_spin.set_sensitive(false);
         self.page_indicator.set_visible_child_name("empty");
-        self.page_metadata.borrow_mut().clear();
         self.previous_button.set_sensitive(false);
         self.next_button.set_sensitive(false);
         self.zoom_button.set_sensitive(false);
+        self.print_button.set_sensitive(false);
         self.page_total.set_text("/ 0");
         self.status.set_text("Documento fechado");
         self.area.queue_draw();
@@ -333,7 +368,29 @@ impl ViewerController {
             let state = self.state.borrow();
             (state.page_index, state.scale, state.rotation)
         };
+        // A fresh document means fresh geometry and a fresh cache identity.
+        self.state.borrow_mut().page_sizes.clear();
+        self.state.borrow_mut().cache_fingerprint = None;
+        // Load the per-page sizes in the background (one extra parse at
+        // open) so continuous mode can lay out heterogeneous pages.
+        {
+            let sender = self.page_sizes_sender.clone();
+            let path_for_sizes = path.clone();
+            let _ = std::thread::Builder::new()
+                .name("gpdfview-page-sizes".into())
+                .spawn(move || {
+                    if let Ok(sizes) = crate::engine::document_page_sizes(&path_for_sizes) {
+                        let _ = sender.send(PageSizesResponse {
+                            path: path_for_sizes,
+                            sizes,
+                        });
+                    }
+                });
+        }
         self.request_render(path, page_index, scale, rotation);
+        // Keyboard shortcuts live on the drawing area: give it focus so
+        // PageDown, +/- and the other keys work right after opening.
+        self.area.grab_focus();
     }
 
     pub(crate) fn navigate_to(&self, page_index: i32) {
@@ -353,6 +410,32 @@ impl ViewerController {
 
     pub(crate) fn rotate_page(&self, delta: i32) {
         rotate_page(self, delta);
+        self.notify_state_changed();
+    }
+
+    /// Switches the display mode (single / continuous / two-page) with a
+    /// real visible effect: canvas size, renders of the visible pages and
+    /// the toggle label are all updated (B7, B49).
+    pub(crate) fn set_layout_mode(&self, mode: crate::viewer_state::LayoutMode) {
+        crate::rendering::apply_layout_mode(self, mode);
+        self.notify_state_changed();
+    }
+
+    /// Turns split view on or off. Passing the mode that is already active
+    /// closes the split (real toggle, B9); activating a split renders the
+    /// secondary page so the panel is never blank.
+    pub(crate) fn set_split_view(&self, mode: crate::viewer_state::SplitViewMode) {
+        crate::rendering::apply_split_view(self, mode);
+        self.notify_state_changed();
+    }
+
+    pub(crate) fn close_split_view(&self) {
+        crate::rendering::close_split_view(self);
+        self.notify_state_changed();
+    }
+
+    pub(crate) fn set_split_sync(&self, sync: bool) {
+        crate::rendering::set_split_sync(self, sync);
         self.notify_state_changed();
     }
 
@@ -593,42 +676,91 @@ impl ViewerController {
     }
 
     pub(crate) fn submit_print(&self) {
+        // Sem documento aberto não há o que imprimir.
+        if self.state.borrow().path.is_none() {
+            self.status
+                .set_text("Abra um PDF antes de imprimir.");
+            return;
+        }
         self.show_print_options_dialog();
     }
 
-    pub(crate) fn submit_print_with_options(&self, options: PrintOptions) {
+    pub(crate) fn submit_print_with_options(&self, options: PrintOptions) -> Result<(), String> {
         let Some(path) = self.state.borrow().path.clone() else {
-            self.status.set_text("Abra um PDF antes de imprimir.");
-            return;
+            return Err("Abra um PDF antes de imprimir.".to_string());
         };
         match self.printer.submit_with_options(path, options) {
             Ok(()) => {
-                self.print_button.set_sensitive(false);
-                self.status
-                    .set_text("Enviando o PDF para a impressora padrão…");
+                // Enquanto houver impressão em andamento, o botão da
+                // impressora vira o botão de cancelar.
+                self.print_button.set_icon_name("process-stop-symbolic");
+                self.print_button
+                    .set_tooltip_text(Some("Cancelar a impressão em andamento"));
+                self.print_button.set_sensitive(true);
+                self.status.set_text(
+                    "Imprimindo… Clique no botão da impressora para cancelar.",
+                );
+                Ok(())
             }
-            Err(error) => self
-                .status
-                .set_text(&format!("Falha na impressão: {error}")),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Cancela o trabalho de impressão em andamento, se houver.
+    pub(crate) fn cancel_print(&self) {
+        if self.printer.cancel_current() {
+            self.status.set_text("Cancelando a impressão…");
+        } else {
+            self.status
+                .set_text("Nenhuma impressão em andamento.");
+        }
+    }
+
+    /// Restaura o botão de imprimir após o fim de um trabalho
+    /// (concluído, com erro ou cancelado).
+    pub(crate) fn finish_print_job(&self) {
+        self.print_button.set_icon_name("printer-symbolic");
+        self.print_button
+            .set_tooltip_text(Some("Enviar o PDF atual para a impressora"));
+        self.print_button
+            .set_sensitive(self.state.borrow().path.is_some());
     }
 
     #[allow(deprecated)]
     pub(crate) fn show_print_options_dialog(&self) {
-        let state = self.state.borrow();
-        let page_count = state.page_count.max(1);
-        let current_page = state.page_index.clamp(0, page_count - 1) + 1;
-        drop(state);
+        // B27: sem documento aberto não há o que imprimir.
+        let (document_path, page_count, current_page, document_rotation) = {
+            let state = self.state.borrow();
+            match state.path.clone() {
+                Some(path) => {
+                    let page_count = state.page_count.max(1) as u32;
+                    let current_page =
+                        (state.page_index.clamp(0, state.page_count.max(1) - 1) + 1) as u32;
+                    (path, page_count, current_page, state.rotation)
+                }
+                None => {
+                    drop(state);
+                    self.status.set_text("Abra um PDF antes de imprimir.");
+                    return;
+                }
+            }
+        };
+
+        let backend = self.printer.backend().clone();
+        let cups_available = backend.cups_available();
+        let printers = list_printers(&backend).unwrap_or_default();
 
         let dialog = gtk::Dialog::builder()
             .transient_for(&self.window)
             .modal(true)
-            .title("Opções de impressão")
+            .title("Imprimir")
             .build();
         dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
         dialog.add_button("Imprimir", gtk::ResponseType::Accept);
 
-        let content = dialog.content_area();
+        let scrolled = gtk::ScrolledWindow::new();
+        scrolled.set_min_content_height(560);
+        scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         let grid = gtk::Grid::new();
         grid.set_margin_top(12);
         grid.set_margin_bottom(12);
@@ -636,119 +768,617 @@ impl ViewerController {
         grid.set_margin_end(12);
         grid.set_row_spacing(8);
         grid.set_column_spacing(10);
+        scrolled.set_child(Some(&grid));
+        dialog.content_area().append(&scrolled);
 
-        let range_label = gtk::Label::new(Some("Intervalo de impressão"));
-        range_label.set_halign(gtk::Align::Start);
-        let range_mode = gtk::ComboBoxText::new();
-        range_mode.append(Some("all"), "Todas as páginas");
-        range_mode.append(Some("current"), "Página atual");
-        range_mode.append(Some("range"), "Intervalo personalizado");
-        range_mode.set_active_id(Some("all"));
-        grid.attach(&range_label, 0, 0, 1, 1);
-        grid.attach(&range_mode, 1, 0, 1, 1);
+        let mut row = 0;
+        let attach_label = |grid: &gtk::Grid, text: &str, row: i32| {
+            let label = gtk::Label::new(Some(text));
+            label.set_halign(gtk::Align::Start);
+            grid.attach(&label, 0, row, 1, 1);
+            label
+        };
 
-        let from_label = gtk::Label::new(Some("Da página"));
-        from_label.set_halign(gtk::Align::Start);
+        // Aviso quando não há CUPS: só dá para salvar como PDF.
+        let warning_label = gtk::Label::new(Some(
+            "Impressão em impressora indisponível: o comando lp (CUPS) não foi \
+             encontrado. Instale o pacote cups-client para imprimir; ainda é \
+             possível salvar como PDF.",
+        ));
+        warning_label.set_wrap(true);
+        warning_label.set_xalign(0.0);
+        warning_label.set_visible(!cups_available);
+        grid.attach(&warning_label, 0, row, 2, 1);
+        row += 1;
+
+        attach_label(&grid, "Destino", row);
+        let destination_combo = gtk::ComboBoxText::new();
+        if cups_available {
+            destination_combo.append(Some("default"), "Impressora padrão");
+            for printer in &printers {
+                destination_combo.append(
+                    Some(&format!("printer:{}", printer.name)),
+                    &printer.name,
+                );
+            }
+        }
+        destination_combo.append(Some("file"), "Salvar como PDF…");
+        destination_combo.set_active_id(Some(if cups_available { "default" } else { "file" }));
+        grid.attach(&destination_combo, 1, row, 1, 1);
+        row += 1;
+
+        // Linha do arquivo de destino (só visível para "Salvar como PDF…").
+        let default_file_name = document_path
+            .file_stem()
+            .map(|stem| format!("{}-impressao.pdf", stem.to_string_lossy()))
+            .unwrap_or_else(|| "documento-impressao.pdf".to_string());
+        let default_file_path = document_path
+            .parent()
+            .map(|parent| parent.join(&default_file_name))
+            .unwrap_or_else(|| PathBuf::from(&default_file_name));
+        let file_path: Rc<RefCell<Option<PathBuf>>> =
+            Rc::new(RefCell::new(Some(default_file_path.clone())));
+        let file_path_label = gtk::Label::new(Some(&default_file_path.display().to_string()));
+        file_path_label.set_halign(gtk::Align::Start);
+        file_path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        file_path_label.set_visible(!cups_available);
+        grid.attach(&file_path_label, 0, row, 1, 1);
+        let choose_file_button = gtk::Button::with_label("Escolher…");
+        choose_file_button.set_visible(!cups_available);
+        grid.attach(&choose_file_button, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Intervalo", row);
+        let range_combo = gtk::ComboBoxText::new();
+        range_combo.append(Some("all"), "Todas as páginas");
+        range_combo.append(Some("current"), "Página atual");
+        range_combo.append(Some("range"), "Intervalo personalizado");
+        range_combo.append(Some("even"), "Páginas pares");
+        range_combo.append(Some("odd"), "Páginas ímpares");
+        range_combo.set_active_id(Some("all"));
+        grid.attach(&range_combo, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Da página", row);
         let from_spin = gtk::SpinButton::with_range(1.0, f64::from(page_count), 1.0);
         from_spin.set_value(1.0);
-        grid.attach(&from_label, 0, 1, 1, 1);
-        grid.attach(&from_spin, 1, 1, 1, 1);
+        from_spin.set_sensitive(false);
+        grid.attach(&from_spin, 1, row, 1, 1);
+        row += 1;
 
-        let to_label = gtk::Label::new(Some("Até a página"));
-        to_label.set_halign(gtk::Align::Start);
+        attach_label(&grid, "Até a página", row);
         let to_spin = gtk::SpinButton::with_range(1.0, f64::from(page_count), 1.0);
         to_spin.set_value(f64::from(page_count));
-        grid.attach(&to_label, 0, 2, 1, 1);
-        grid.attach(&to_spin, 1, 2, 1, 1);
+        to_spin.set_sensitive(false);
+        grid.attach(&to_spin, 1, row, 1, 1);
+        row += 1;
 
-        let copies_label = gtk::Label::new(Some("Cópias"));
-        copies_label.set_halign(gtk::Align::Start);
+        attach_label(&grid, "Cópias", row);
         let copies_spin = gtk::SpinButton::with_range(1.0, 99.0, 1.0);
         copies_spin.set_value(1.0);
-        grid.attach(&copies_label, 0, 3, 1, 1);
-        grid.attach(&copies_spin, 1, 3, 1, 1);
+        grid.attach(&copies_spin, 1, row, 1, 1);
+        row += 1;
 
-        let orientation_label = gtk::Label::new(Some("Orientação"));
-        orientation_label.set_halign(gtk::Align::Start);
-        let orientation = gtk::ComboBoxText::new();
-        orientation.append(Some("portrait"), "Retrato");
-        orientation.append(Some("landscape"), "Paisagem");
-        orientation.set_active_id(Some("portrait"));
-        grid.attach(&orientation_label, 0, 4, 1, 1);
-        grid.attach(&orientation, 1, 4, 1, 1);
+        attach_label(&grid, "Intercalar cópias", row);
+        let collate_check = gtk::CheckButton::with_label("Intercalar");
+        collate_check.set_active(true);
+        collate_check.set_sensitive(false);
+        grid.attach(&collate_check, 1, row, 1, 1);
+        row += 1;
 
-        let scale_label = gtk::Label::new(Some("Escala (%)"));
-        scale_label.set_halign(gtk::Align::Start);
+        attach_label(&grid, "Papel", row);
+        let paper_combo = gtk::ComboBoxText::new();
+        for paper in PAPER_SIZES {
+            paper_combo.append(Some(paper.media), paper.name);
+        }
+        paper_combo.set_active_id(Some("A4"));
+        grid.attach(&paper_combo, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Orientação", row);
+        let orientation_combo = gtk::ComboBoxText::new();
+        orientation_combo.append(Some("portrait"), "Retrato");
+        orientation_combo.append(Some("landscape"), "Paisagem");
+        orientation_combo.append(Some("auto"), "Automática");
+        orientation_combo.set_active_id(Some("portrait"));
+        grid.attach(&orientation_combo, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Escala", row);
+        let scale_combo = gtk::ComboBoxText::new();
+        scale_combo.append(Some("fit"), "Ajustar à página");
+        scale_combo.append(Some("actual"), "Tamanho real (100%)");
+        scale_combo.append(Some("percent"), "Personalizada");
+        scale_combo.set_active_id(Some("actual"));
+        grid.attach(&scale_combo, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Escala (%)", row);
         let scale_spin = gtk::SpinButton::with_range(10.0, 400.0, 5.0);
         scale_spin.set_value(100.0);
-        grid.attach(&scale_label, 0, 5, 1, 1);
-        grid.attach(&scale_spin, 1, 5, 1, 1);
+        scale_spin.set_sensitive(false);
+        grid.attach(&scale_spin, 1, row, 1, 1);
+        row += 1;
 
-        let range_mode_for_updates = range_mode.clone();
-        let from_spin_for_updates = from_spin.clone();
-        let to_spin_for_updates = to_spin.clone();
-        range_mode.connect_changed(move |_| {
-            let mode = range_mode_for_updates
-                .active_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "all".to_string());
-            let custom_range = mode == "range";
-            from_spin_for_updates.set_sensitive(custom_range);
-            to_spin_for_updates.set_sensitive(custom_range);
-            let (from, to) =
-                normalize_print_page_range(mode.as_str(), page_count as u32, current_page as u32)
-                    .unwrap_or((1, page_count as u32));
-            from_spin_for_updates.set_value(from as f64);
-            to_spin_for_updates.set_value(to as f64);
-        });
-        {
-            let mode = range_mode
-                .active_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "all".to_string());
-            let custom_range = mode == "range";
-            from_spin.set_sensitive(custom_range);
-            to_spin.set_sensitive(custom_range);
-            let (from, to) =
-                normalize_print_page_range(mode.as_str(), page_count as u32, current_page as u32)
-                    .unwrap_or((1, page_count as u32));
-            from_spin.set_value(from as f64);
-            to_spin.set_value(to as f64);
+        attach_label(&grid, "Margem (mm)", row);
+        let margin_spin = gtk::SpinButton::with_range(0.0, 25.0, 1.0);
+        margin_spin.set_value(0.0);
+        grid.attach(&margin_spin, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Páginas por folha", row);
+        let per_sheet_combo = gtk::ComboBoxText::new();
+        for count in ["1", "2", "4", "6", "9", "16"] {
+            per_sheet_combo.append(Some(count), count);
         }
+        per_sheet_combo.set_active_id(Some("1"));
+        grid.attach(&per_sheet_combo, 1, row, 1, 1);
+        row += 1;
 
-        content.append(&grid);
+        attach_label(&grid, "Ordem das páginas", row);
+        let order_combo = gtk::ComboBoxText::new();
+        order_combo.append(Some("rows"), "Linhas primeiro");
+        order_combo.append(Some("columns"), "Colunas primeiro");
+        order_combo.set_active_id(Some("rows"));
+        order_combo.set_sensitive(false);
+        grid.attach(&order_combo, 1, row, 1, 1);
+        row += 1;
 
-        let controller = self.clone();
-        dialog.connect_response(move |dialog, response| {
-            if response == gtk::ResponseType::Accept {
-                let mode = range_mode
+        attach_label(&grid, "Cor", row);
+        let color_combo = gtk::ComboBoxText::new();
+        color_combo.append(Some("color"), "Colorido");
+        color_combo.append(Some("gray"), "Escala de cinza");
+        color_combo.set_active_id(Some("color"));
+        grid.attach(&color_combo, 1, row, 1, 1);
+        row += 1;
+
+        attach_label(&grid, "Frente e verso", row);
+        let duplex_combo = gtk::ComboBoxText::new();
+        duplex_combo.append(Some("one-sided"), "Um lado");
+        duplex_combo.append(Some("long-edge"), "Borda longa");
+        duplex_combo.append(Some("short-edge"), "Borda curta");
+        duplex_combo.set_active_id(Some("one-sided"));
+        grid.attach(&duplex_combo, 1, row, 1, 1);
+        row += 1;
+
+        let duplex_note = gtk::Label::new(Some(
+            "Esta impressora não anuncia frente e verso; a opção pode ser recusada pelo CUPS.",
+        ));
+        duplex_note.set_wrap(true);
+        duplex_note.set_xalign(0.0);
+        duplex_note.set_visible(false);
+        grid.attach(&duplex_note, 0, row, 2, 1);
+        row += 1;
+
+        attach_label(&grid, "Rotação", row);
+        let rotation_combo = gtk::ComboBoxText::new();
+        for degrees in ["0", "90", "180", "270"] {
+            rotation_combo.append(Some(degrees), &format!("{degrees}°"));
+        }
+        rotation_combo.set_active_id(Some(match document_rotation.rem_euclid(360) {
+            90 => "90",
+            180 => "180",
+            270 => "270",
+            _ => "0",
+        }));
+        grid.attach(&rotation_combo, 1, row, 1, 1);
+        row += 1;
+
+        let preview_label = gtk::Label::new(Some("Pré-visualização (primeira folha)"));
+        preview_label.set_halign(gtk::Align::Start);
+        grid.attach(&preview_label, 0, row, 2, 1);
+        row += 1;
+
+        let preview_picture = gtk::Picture::new();
+        preview_picture.set_can_shrink(true);
+        preview_picture.set_size_request(260, 340);
+        preview_picture.set_halign(gtk::Align::Center);
+        grid.attach(&preview_picture, 0, row, 2, 1);
+        row += 1;
+
+        let dialog_status = gtk::Label::new(None);
+        dialog_status.set_wrap(true);
+        dialog_status.set_xalign(0.0);
+        grid.attach(&dialog_status, 0, row, 2, 1);
+
+        // Estado compartilhado entre os controles do diálogo.
+        let preview_dirty = Rc::new(Cell::new(true));
+        let preview_generation = Rc::new(Cell::new(0u64));
+        let (preview_tx, preview_rx) = mpsc::channel::<(u64, Result<PreviewImage, String>)>();
+        let preview_rx = Rc::new(RefCell::new(preview_rx));
+        let duplex_cache: Rc<RefCell<std::collections::HashMap<String, Option<Vec<Duplex>>>>> =
+            Rc::new(RefCell::new(std::collections::HashMap::new()));
+
+        // Lê as opções atuais dos controles. É a única fonte para o envio
+        // e para a pré-visualização.
+        let collect_options = {
+            let range_combo = range_combo.clone();
+            let from_spin = from_spin.clone();
+            let to_spin = to_spin.clone();
+            let copies_spin = copies_spin.clone();
+            let collate_check = collate_check.clone();
+            let destination_combo = destination_combo.clone();
+            let file_path = file_path.clone();
+            let paper_combo = paper_combo.clone();
+            let orientation_combo = orientation_combo.clone();
+            let scale_combo = scale_combo.clone();
+            let scale_spin = scale_spin.clone();
+            let margin_spin = margin_spin.clone();
+            let per_sheet_combo = per_sheet_combo.clone();
+            let order_combo = order_combo.clone();
+            let color_combo = color_combo.clone();
+            let duplex_combo = duplex_combo.clone();
+            let rotation_combo = rotation_combo.clone();
+            Rc::new(move || {
+                let mode = range_combo
                     .active_id()
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "all".to_string());
-                let (mut from, mut to) = match mode.as_str() {
-                    "all" => (1_u32, page_count as u32),
-                    "current" => (current_page as u32, current_page as u32),
+                let (from, to) = (
+                    from_spin.value_as_int().max(1) as u32,
+                    to_spin.value_as_int().max(1) as u32,
+                );
+                let (page_range, page_set) = match mode.as_str() {
+                    "all" => (None, PageSet::All),
+                    "current" => (Some((current_page, current_page)), PageSet::All),
                     "range" => (
-                        from_spin.value_as_int().max(1) as u32,
-                        to_spin.value_as_int().max(1) as u32,
+                        normalize_print_page_range(
+                            "range",
+                            page_count,
+                            current_page,
+                            Some((from, to)),
+                        ),
+                        PageSet::All,
                     ),
-                    _ => (1_u32, page_count as u32),
+                    "even" => (None, PageSet::Even),
+                    "odd" => (None, PageSet::Odd),
+                    _ => (None, PageSet::All),
                 };
-                if mode == "range" && to < from {
-                    std::mem::swap(&mut from, &mut to);
-                }
-                let options = PrintOptions {
-                    page_range: Some((from, to)),
-                    copies: copies_spin.value_as_int().max(1) as u32,
-                    orientation: match orientation.active_id().as_deref() {
+                let destination = destination_combo
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let (printer, print_to_file) = if destination == "file" {
+                    (None, file_path.borrow().clone())
+                } else if let Some(name) = destination.strip_prefix("printer:") {
+                    (Some(name.to_string()), None)
+                } else {
+                    (None, None)
+                };
+                let is_file = print_to_file.is_some();
+                PrintOptions {
+                    page_range,
+                    page_set,
+                    copies: if is_file {
+                        1
+                    } else {
+                        copies_spin.value_as_int().max(1) as u32
+                    },
+                    collate: !is_file && collate_check.is_active(),
+                    printer,
+                    print_to_file,
+                    orientation: match orientation_combo.active_id().as_deref() {
                         Some("landscape") => PrintOrientation::Landscape,
+                        Some("auto") => PrintOrientation::Auto,
                         _ => PrintOrientation::Portrait,
                     },
-                    scale_percent: scale_spin.value_as_int().clamp(10, 400) as u32,
+                    scale: match scale_combo.active_id().as_deref() {
+                        Some("fit") => PrintScale::FitToPage,
+                        Some("percent") => {
+                            PrintScale::Percent(scale_spin.value_as_int().clamp(10, 400) as u32)
+                        }
+                        _ => PrintScale::ActualSize,
+                    },
+                    paper: paper_combo
+                        .active_id()
+                        .map(|id| paper_size_by_name(&id))
+                        .unwrap_or(PAPER_A4),
+                    margin_mm: margin_spin.value(),
+                    pages_per_sheet: per_sheet_combo
+                        .active_id()
+                        .and_then(|id| id.parse::<u32>().ok())
+                        .unwrap_or(1),
+                    sheet_order: match order_combo.active_id().as_deref() {
+                        Some("columns") => SheetOrder::ColumnsFirst,
+                        _ => SheetOrder::RowsFirst,
+                    },
+                    color: match color_combo.active_id().as_deref() {
+                        Some("gray") => PrintColor::Grayscale,
+                        _ => PrintColor::Color,
+                    },
+                    duplex: if is_file {
+                        Duplex::OneSided
+                    } else {
+                        match duplex_combo.active_id().as_deref() {
+                            Some("long-edge") => Duplex::LongEdge,
+                            Some("short-edge") => Duplex::ShortEdge,
+                            _ => Duplex::OneSided,
+                        }
+                    },
+                    rotation: rotation_combo
+                        .active_id()
+                        .and_then(|id| id.parse::<i32>().ok())
+                        .unwrap_or(0),
+                }
+            })
+        };
+
+        // Atualiza a disponibilidade de frente e verso para a impressora
+        // selecionada (com cache por impressora).
+        let update_duplex = {
+            let duplex_combo = duplex_combo.clone();
+            let duplex_note = duplex_note.clone();
+            let duplex_cache = duplex_cache.clone();
+            let backend = backend.clone();
+            Rc::new(move |printer: Option<String>| {
+                let Some(printer) = printer else {
+                    duplex_combo.set_sensitive(true);
+                    duplex_note.set_visible(false);
+                    return;
                 };
-                controller.submit_print_with_options(options);
+                let supported = {
+                    let mut cache = duplex_cache.borrow_mut();
+                    if let Some(supported) = cache.get(&printer) {
+                        supported.clone()
+                    } else {
+                        let supported =
+                            printer_duplex_options(&backend, &printer);
+                        cache.insert(printer.clone(), supported.clone());
+                        supported
+                    }
+                };
+                match supported {
+                    Some(options) => {
+                        let has_duplex = options
+                            .iter()
+                            .any(|option| *option != Duplex::OneSided);
+                        duplex_combo.set_sensitive(has_duplex);
+                        duplex_note.set_visible(!has_duplex);
+                        if !has_duplex {
+                            duplex_combo.set_active_id(Some("one-sided"));
+                        }
+                    }
+                    None => {
+                        duplex_combo.set_sensitive(true);
+                        duplex_note.set_visible(false);
+                    }
+                }
+            })
+        };
+
+        // Liga os controles entre si.
+        let mark_dirty = {
+            let preview_dirty = preview_dirty.clone();
+            Rc::new(move || preview_dirty.set(true))
+        };
+        {
+            let destination_combo = destination_combo.clone();
+            let file_path_label = file_path_label.clone();
+            let choose_file_button = choose_file_button.clone();
+            let copies_spin = copies_spin.clone();
+            let collate_check = collate_check.clone();
+            let duplex_combo = duplex_combo.clone();
+            let duplex_note = duplex_note.clone();
+            let mark_dirty = mark_dirty.clone();
+            let update_duplex = update_duplex.clone();
+            destination_combo.connect_changed(move |combo| {
+                let destination = combo
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let is_file = destination == "file";
+                file_path_label.set_visible(is_file);
+                choose_file_button.set_visible(is_file);
+                copies_spin.set_sensitive(!is_file);
+                collate_check.set_sensitive(!is_file);
+                if is_file {
+                    duplex_combo.set_sensitive(false);
+                    duplex_note.set_visible(false);
+                } else {
+                    let printer = destination
+                        .strip_prefix("printer:")
+                        .map(|name| name.to_string());
+                    update_duplex(printer);
+                }
+                mark_dirty();
+            });
+        }
+        {
+            let range_combo = range_combo.clone();
+            let from_spin = from_spin.clone();
+            let to_spin = to_spin.clone();
+            let mark_dirty = mark_dirty.clone();
+            range_combo.connect_changed(move |combo| {
+                let mode = combo
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "all".to_string());
+                let custom_range = mode == "range";
+                from_spin.set_sensitive(custom_range);
+                to_spin.set_sensitive(custom_range);
+                let (from, to) = normalize_print_page_range(
+                    mode.as_str(),
+                    page_count,
+                    current_page,
+                    Some((
+                        from_spin.value_as_int().max(1) as u32,
+                        to_spin.value_as_int().max(1) as u32,
+                    )),
+                )
+                .unwrap_or((1, page_count));
+                from_spin.set_value(from as f64);
+                to_spin.set_value(to as f64);
+                mark_dirty();
+            });
+        }
+        {
+            let copies_spin = copies_spin.clone();
+            let collate_check = collate_check.clone();
+            let mark_dirty = mark_dirty.clone();
+            copies_spin.connect_value_changed(move |spin| {
+                collate_check.set_sensitive(spin.value_as_int() > 1);
+                mark_dirty();
+            });
+        }
+        {
+            let scale_combo = scale_combo.clone();
+            let scale_spin = scale_spin.clone();
+            let mark_dirty = mark_dirty.clone();
+            scale_combo.connect_changed(move |combo| {
+                let custom = combo.active_id().as_deref() == Some("percent");
+                scale_spin.set_sensitive(custom);
+                mark_dirty();
+            });
+        }
+        {
+            let per_sheet_combo = per_sheet_combo.clone();
+            let order_combo = order_combo.clone();
+            let mark_dirty = mark_dirty.clone();
+            per_sheet_combo.connect_changed(move |combo| {
+                let multi = combo
+                    .active_id()
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .unwrap_or(1)
+                    > 1;
+                order_combo.set_sensitive(multi);
+                mark_dirty();
+            });
+        }
+        for widget in [
+            margin_spin.clone(),
+            scale_spin.clone(),
+            from_spin.clone(),
+            to_spin.clone(),
+        ] {
+            let mark_dirty = mark_dirty.clone();
+            widget.connect_value_changed(move |_| mark_dirty());
+        }
+        for combo in [
+            paper_combo.clone(),
+            orientation_combo.clone(),
+            color_combo.clone(),
+            duplex_combo.clone(),
+            rotation_combo.clone(),
+            order_combo.clone(),
+        ] {
+            let mark_dirty = mark_dirty.clone();
+            combo.connect_changed(move |_| mark_dirty());
+        }
+
+        // Escolha do arquivo de destino.
+        {
+            let file_path = file_path.clone();
+            let file_path_label = file_path_label.clone();
+            let window = self.window.clone();
+            choose_file_button.connect_clicked(move |_| {
+                let file_dialog = gtk::FileChooserNative::builder()
+                    .title("Salvar PDF")
+                    .action(gtk::FileChooserAction::Save)
+                    .transient_for(&window)
+                    .modal(true)
+                    .build();
+                file_dialog.set_current_name(&default_file_name);
+                let file_path = file_path.clone();
+                let file_path_label = file_path_label.clone();
+                file_dialog.connect_response(move |dialog, response| {
+                    if response == gtk::ResponseType::Accept {
+                        if let Some(file) = dialog.file() {
+                            if let Some(path) = file.path() {
+                                file_path_label
+                                    .set_text(&path.display().to_string());
+                                *file_path.borrow_mut() = Some(path);
+                            }
+                        }
+                    }
+                    dialog.destroy();
+                });
+                file_dialog.show();
+            });
+        }
+
+        // Pré-visualização: um laço curto verifica se as opções mudaram
+        // (gera a primeira folha em segundo plano) e aplica o resultado.
+        {
+            let dialog_weak = dialog.downgrade();
+            let picture_weak = preview_picture.downgrade();
+            let preview_rx = preview_rx.clone();
+            let preview_dirty = preview_dirty.clone();
+            let preview_generation = preview_generation.clone();
+            let collect = collect_options.clone();
+            let path = document_path.clone();
+            let preview_tx = preview_tx;
+            gtk::glib::timeout_add_local(Duration::from_millis(200), move || {
+                let Some(_dialog) = dialog_weak.upgrade() else {
+                    return gtk::glib::ControlFlow::Break;
+                };
+                if let Ok(rx) = preview_rx.try_borrow_mut() {
+                    while let Ok((generation, result)) = rx.try_recv() {
+                        if generation != preview_generation.get() {
+                            continue;
+                        }
+                        if let Ok(image) = result {
+                            if let Some(picture) = picture_weak.upgrade() {
+                                let bytes = gtk::glib::Bytes::from_owned(image.pixels);
+                                let texture = gtk::gdk::MemoryTexture::new(
+                                    image.width,
+                                    image.height,
+                                    gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                                    &bytes,
+                                    image.stride,
+                                );
+                                picture.set_paintable(Some(&texture));
+                            }
+                        }
+                    }
+                }
+                if preview_dirty.get() {
+                    preview_dirty.set(false);
+                    let generation = preview_generation.get() + 1;
+                    preview_generation.set(generation);
+                    let options = collect();
+                    let tx = preview_tx.clone();
+                    let path_for_preview = path.clone();
+                    thread::Builder::new()
+                        .name("gpdfview-print-preview".into())
+                        .spawn(move || {
+                            let result =
+                                render_print_preview(&path_for_preview, &options, 480);
+                            let _ = tx.send((generation, result));
+                        })
+                        .ok();
+                }
+                gtk::glib::ControlFlow::Continue
+            });
+        }
+
+        let controller = self.clone();
+        let dialog_status_for_response = dialog_status.clone();
+        let collect_for_response = collect_options.clone();
+        dialog.connect_response(move |dialog, response| {
+            if response == gtk::ResponseType::Accept {
+                let options = collect_for_response();
+                if options.print_to_file.is_none() && !cups_available {
+                    dialog_status_for_response.set_text(
+                        "Impressão indisponível: o comando lp não foi encontrado. \
+                         Escolha salvar como PDF.",
+                    );
+                    return;
+                }
+                if let Some(path) = &options.print_to_file {
+                    if path.as_os_str().is_empty() {
+                        dialog_status_for_response
+                            .set_text("Escolha o arquivo de destino.");
+                        return;
+                    }
+                }
+                match controller.submit_print_with_options(options) {
+                    Ok(()) => dialog.close(),
+                    Err(error) => dialog_status_for_response
+                        .set_text(&format!("Falha na impressão: {error}")),
+                }
+            } else {
+                dialog.close();
             }
-            dialog.close();
         });
 
         dialog.present();
@@ -941,10 +1571,41 @@ mod tests {
 
     #[test]
     fn custom_print_ranges_are_normalized_for_all_current_and_page_selections() {
-        assert_eq!(normalize_print_page_range("all", 10, 3), Some((1, 10)));
-        assert_eq!(normalize_print_page_range("current", 10, 3), Some((3, 3)));
-        assert_eq!(normalize_print_page_range("range", 10, 3), Some((1, 10)));
-        assert_eq!(normalize_print_page_range("range", 10, 11), Some((1, 10)));
+        assert_eq!(
+            normalize_print_page_range("all", 10, 3, None),
+            Some((1, 10))
+        );
+        assert_eq!(
+            normalize_print_page_range("current", 10, 3, None),
+            Some((3, 3))
+        );
+        // O intervalo digitado é respeitado.
+        assert_eq!(
+            normalize_print_page_range("range", 10, 3, Some((2, 5))),
+            Some((2, 5))
+        );
+        // Intervalo invertido é ordenado.
+        assert_eq!(
+            normalize_print_page_range("range", 10, 3, Some((7, 4))),
+            Some((4, 7))
+        );
+        // Fora dos limites é ajustado ao documento.
+        assert_eq!(
+            normalize_print_page_range("range", 10, 3, Some((0, 99))),
+            Some((1, 10))
+        );
+        assert_eq!(
+            normalize_print_page_range("range", 10, 11, Some((2, 5))),
+            Some((2, 5))
+        );
+        assert_eq!(
+            normalize_print_page_range("even", 10, 3, None),
+            Some((1, 10))
+        );
+        assert_eq!(
+            normalize_print_page_range("odd", 10, 3, None),
+            Some((1, 10))
+        );
     }
 
     #[test]

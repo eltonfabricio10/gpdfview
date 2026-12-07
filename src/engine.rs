@@ -12,7 +12,12 @@ use std::thread;
 
 const RENDER_SCALE_LIMIT: f64 = 4.0;
 const PAGE_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
-const MAX_PENDING_PREFETCHES: usize = 4;
+/// Bounds the queued prefetches: the visible companion page plus the ±2
+/// neighbours of the current page (5 at most) fit with room to spare.
+const MAX_PENDING_PREFETCHES: usize = 6;
+/// Bounds how many rendered pages can wait undelivered to the UI. Without
+/// a bound, a burst of obsolete renders could pile up in memory (B14).
+const RESPONSE_CHANNEL_CAPACITY: usize = 16;
 const MAX_PDF_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -343,7 +348,7 @@ pub struct PdfRenderer {
 impl PdfRenderer {
     pub fn new() -> Result<Self, std::io::Error> {
         let pending = Arc::new((Mutex::new(PendingState::default()), Condvar::new()));
-        let (response_tx, responses) = mpsc::channel();
+        let (response_tx, responses) = mpsc::sync_channel(RESPONSE_CHANNEL_CAPACITY);
         let worker_pending = Arc::clone(&pending);
 
         thread::Builder::new()
@@ -463,9 +468,39 @@ impl Drop for PdfRenderer {
     }
 }
 
+/// The scale the engine will actually render at for the given page size and
+/// requested scale: the memory budget may reduce it. `request_render` must
+/// use this same value for the cache key, or a render stored under the
+/// reduced scale would never be found again (B57).
+pub(crate) fn effective_render_scale(
+    requested_scale: f64,
+    rotated_width_points: f64,
+    rotated_height_points: f64,
+) -> f64 {
+    choose_render_scale(rotated_width_points, rotated_height_points, requested_scale)
+        .unwrap_or_else(|_| requested_scale.clamp(0.1, RENDER_SCALE_LIMIT))
+}
+
+/// Unrotated page sizes (width, height) in points, in document order. Read
+/// once per document open on a background thread so continuous mode can lay
+/// out heterogeneous pages without assuming a uniform height (M1).
+pub(crate) fn document_page_sizes(path: &PathBuf) -> Result<Vec<(f64, f64)>, String> {
+    let document = load_document(path)?;
+    let _guard = crate::poppler_lock::lock()?;
+    let page_count = document.n_pages();
+    let mut sizes = Vec::with_capacity(page_count.max(0) as usize);
+    for index in 0..page_count {
+        let Some(page) = document.page(index) else {
+            break;
+        };
+        sizes.push(page.size());
+    }
+    Ok(sizes)
+}
+
 fn render_worker(
     pending: Arc<(Mutex<PendingState>, Condvar)>,
-    responses: mpsc::Sender<RenderResult>,
+    responses: mpsc::SyncSender<RenderResult>,
 ) {
     let mut current_path = None;
     let mut current_document: Option<Document> = None;
@@ -528,6 +563,20 @@ fn render_worker(
                 message,
             }),
         };
+
+        // Cooperative cancellation (B14): if a newer explicit request arrived
+        // while this page was rendering, the result is already obsolete —
+        // drop it here instead of queueing it behind the current request.
+        // Prefetches never supersede an explicit request.
+        let superseded = {
+            let (lock, _) = &*pending;
+            lock.lock()
+                .map(|state| state.request.is_some())
+                .unwrap_or(false)
+        };
+        if superseded {
+            continue;
+        }
 
         if responses.send(response).is_err() {
             drop_document(&mut current_document);

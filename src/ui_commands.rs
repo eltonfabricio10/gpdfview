@@ -1,5 +1,4 @@
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gtk4 as gtk;
 use gtk4::prelude::*;
@@ -32,7 +31,7 @@ pub(crate) enum UiCommand {
 }
 
 pub(crate) fn dispatch_ui_command(
-    controller: &ViewerController,
+    controller: Rc<ViewerController>,
     command: UiCommand,
     sidebar: Option<&gtk4::Box>,
 ) {
@@ -77,7 +76,7 @@ pub(crate) fn dispatch_ui_command(
             controller.show_settings_dialog();
         }
         UiCommand::ToggleFullscreen => {
-            crate::navigation::toggle_fullscreen(controller);
+            crate::navigation::toggle_fullscreen(&controller);
         }
         UiCommand::TogglePresentation => {
             controller.toggle_presentation_mode();
@@ -103,46 +102,18 @@ pub(crate) fn dispatch_ui_command(
             }
         }
         UiCommand::ToggleSplitViewHorizontal => {
-            let mut state = controller.state.borrow_mut();
-            state.split_mode = SplitViewMode::Horizontal;
-            let max_index = state.page_count.max(1) - 1;
-            state.split_secondary_page_index = if state.page_count > 0 {
-                (state.page_index + 1).clamp(0, max_index)
-            } else {
-                0
-            };
-            drop(state);
-            crate::rendering::update_canvas_size(controller);
-            controller.area.queue_draw();
+            controller.set_split_view(SplitViewMode::Horizontal);
         }
         UiCommand::ToggleSplitViewVertical => {
-            let mut state = controller.state.borrow_mut();
-            state.split_mode = SplitViewMode::Vertical;
-            let max_index = state.page_count.max(1) - 1;
-            state.split_secondary_page_index = if state.page_count > 0 {
-                (state.page_index + 1).clamp(0, max_index)
-            } else {
-                0
-            };
-            drop(state);
-            crate::rendering::update_canvas_size(controller);
-            controller.area.queue_draw();
+            controller.set_split_view(SplitViewMode::Vertical);
         }
         UiCommand::CloseSplitView => {
-            let mut state = controller.state.borrow_mut();
-            state.split_mode = SplitViewMode::Off;
-            state.split_secondary_page_index = state.page_index;
-            drop(state);
-            crate::rendering::update_canvas_size(controller);
-            controller.area.queue_draw();
+            controller.close_split_view();
         }
         UiCommand::ToggleSplitSync => {
-            let mut state = controller.state.borrow_mut();
-            state.split_sync = !state.split_sync;
-            if state.split_sync {
-                state.sync_split_view_to_primary();
-            }
-            let mode_message = if state.split_sync {
+            let sync = !controller.state.borrow().split_sync;
+            controller.set_split_sync(sync);
+            let mode_message = if sync {
                 "sincronizado"
             } else {
                 "desacoplado"
@@ -150,32 +121,30 @@ pub(crate) fn dispatch_ui_command(
             controller
                 .status
                 .set_text(&format!("Divisão de visualização {mode_message}."));
-            drop(state);
-            controller.area.queue_draw();
         }
         UiCommand::ShowDocumentProperties => {
             controller.show_document_properties();
         }
         UiCommand::ZoomPreset(scale) => {
-            crate::navigation::set_zoom(controller, scale);
+            crate::navigation::set_zoom(&controller, scale);
         }
         UiCommand::FitWidth => {
-            crate::navigation::fit_width(controller);
+            crate::navigation::fit_width(&controller);
         }
         UiCommand::FitPage => {
-            crate::navigation::fit_page(controller);
+            crate::navigation::fit_page(&controller);
         }
         UiCommand::CycleLayoutMode => {
-            cycle_layout_mode(controller);
+            cycle_layout_mode(&controller);
         }
         UiCommand::CloseActiveDocument => {
-            close_active_document(controller);
+            close_active_document(&controller);
         }
         UiCommand::RestoreClosedTab => {
-            restore_closed_tab(controller);
+            restore_closed_tab(&controller);
         }
         UiCommand::JumpToPage => {
-            show_jump_to_page_dialog(controller);
+            show_jump_to_page_dialog(Rc::clone(&controller));
         }
     }
 }
@@ -189,34 +158,13 @@ fn cycle_layout_mode(controller: &ViewerController) {
         return;
     }
     let next_mode = controller.state.borrow().layout_mode.next();
-    {
-        let mut state = controller.state.borrow_mut();
-        state.layout_mode = next_mode;
-        if state.split_mode != crate::viewer_state::SplitViewMode::Off {
-            state.split_mode = crate::viewer_state::SplitViewMode::Off;
-            state.split_secondary_page_index = state.page_index;
-        }
-    }
-    update_layout_label(controller);
-    crate::rendering::update_canvas_size(controller);
-    controller.area.queue_draw();
-}
-
-fn update_layout_label(controller: &ViewerController) {
-    let label = controller.state.borrow().layout_mode.as_str();
-    let text = match label {
-        "single" => "Página única",
-        "continuous" => "Contínuo",
-        "two-page" => "Duas páginas",
-        _ => "Página única",
-    };
-    controller.layout_toggle.set_label(text);
+    controller.set_layout_mode(next_mode);
 }
 
 fn close_active_document(controller: &ViewerController) {
-    let Some(path) = controller.state.borrow().path.clone() else {
+    if controller.state.borrow().path.is_none() {
         return;
-    };
+    }
     let mut state = controller.state.borrow_mut();
     state.page_index = 0;
     state.page_count = 0;
@@ -225,6 +173,8 @@ fn close_active_document(controller: &ViewerController) {
     state.rotation = 0;
     state.page_width_points = 0.0;
     state.page_height_points = 0.0;
+    state.page_sizes.clear();
+    state.cache_fingerprint = None;
     state.search_query.clear();
     state.search_results.clear();
     state.search_highlights.clear();
@@ -232,9 +182,13 @@ fn close_active_document(controller: &ViewerController) {
     state.split_mode = crate::viewer_state::SplitViewMode::Off;
     drop(state);
     *controller.surface.borrow_mut() = None;
-    update_layout_label(controller);
+    // The render cache belongs to the closed document (B16).
+    controller.cache.borrow_mut().clear();
+    controller.page_metadata.borrow_mut().clear();
+    controller.sync_layout_toggle_label();
     crate::rendering::update_canvas_size(controller);
     controller.area.queue_draw();
+    controller.print_button.set_sensitive(false);
     controller.status.set_text("Documento fechado.");
 }
 
@@ -254,7 +208,7 @@ fn restore_closed_tab(controller: &ViewerController) {
     controller.open_document(path);
 }
 
-fn show_jump_to_page_dialog(controller: &ViewerController) {
+fn show_jump_to_page_dialog(controller: Rc<ViewerController>) {
     let page_count = controller.state.borrow().page_count;
     if page_count <= 0 {
         controller
@@ -288,25 +242,18 @@ fn show_jump_to_page_dialog(controller: &ViewerController) {
     box_.append(&spin);
     content.append(&box_);
 
-    let search_gen = controller.search_generation.clone();
-    let state = Rc::clone(&controller.state);
-    let area = controller.area.clone();
-    let scrolled = controller.scrolled.clone();
+    // B5: jumping must render the requested page, not just update the state
+    // and queue a draw. `navigate_to` requests the render (and persists the
+    // view on a cache hit) and notifies the state listeners. The search
+    // generation is bumped first so a search running in the background
+    // cannot pull the view back to its first match afterwards.
     dialog.connect_response(move |d, response| {
         if response == gtk::ResponseType::Ok {
             let page = spin.value() as i32 - 1;
-            let path_opt = { state.borrow().path.clone() };
-            if let Some(path) = path_opt {
-                crate::navigation::navigate_to_with_gen(
-                    search_gen.clone(),
-                    Rc::clone(&state),
-                    area.clone(),
-                    scrolled.clone(),
-                    path,
-                    page,
-                    true,
-                );
-            }
+            controller
+                .search_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            controller.navigate_to(page);
         }
         d.close();
     });

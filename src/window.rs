@@ -17,8 +17,8 @@ use crate::document_actions::{open_document_in_new_tab, show_open_dialog, OpenDo
 use crate::document_tabs::DocumentTabManager;
 use crate::keyboard::KeyAction;
 use crate::layout::{
-    cairo_search_highlight_rects, continuous_page_at_offset, continuous_page_top,
-    CONTINUOUS_PAGE_GAP, CONTINUOUS_SIDE_MARGIN, CONTINUOUS_TOP_MARGIN,
+    cairo_search_highlight_rects, continuous_page_at_offset_for_sizes, continuous_page_tops,
+    rotated_size, CONTINUOUS_SIDE_MARGIN,
 };
 use crate::printing::PrintService;
 use crate::session::{
@@ -299,10 +299,22 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     {
         let print_manager = tab_manager.clone();
         let fallback = initial.clone();
+        let printer = printer.clone();
         print_button.connect_clicked(move |_| {
-            active_controller(&print_manager, &fallback).submit_print();
+            // Enquanto houver impressão em andamento, o botão cancela.
+            if printer.has_active_job() {
+                active_controller(&print_manager, &fallback).cancel_print();
+            } else {
+                active_controller(&print_manager, &fallback).submit_print();
+            }
         });
     }
+
+    // Sem aviso de inicialização aqui: a barra de status vive no
+    // controlador do documento (invisível sem documento, e o status da
+    // renderização a sobrescreveria de imediato com documento). A falta
+    // do CUPS é avisada onde importa: no diálogo de impressão e na
+    // falha rápida de `submit_print_with_options`, antes de renderizar.
 
     if should_resume_last_document() {
         let restore_path = crate::session::last_opened_document()
@@ -407,7 +419,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let sidebar_command_controller = initial.clone();
     sidebar_button.connect_clicked(move |_| {
         dispatch_ui_command(
-            &sidebar_command_controller,
+            sidebar_command_controller.clone(),
             UiCommand::ToggleSidebar,
             Some(&sidebar_toggle),
         );
@@ -446,6 +458,11 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let file_print_item = append_menu_item(&file_menu_box, "Imprimir", move || {
         active_controller(&menu_print_manager, &menu_print_fallback).submit_print();
     });
+    let menu_cancel_manager = tab_manager.clone();
+    let menu_cancel_fallback = initial.clone();
+    let _file_cancel_item = append_menu_item(&file_menu_box, "Cancelar impressão", move || {
+        active_controller(&menu_cancel_manager, &menu_cancel_fallback).cancel_print();
+    });
     let menu_props_manager = tab_manager.clone();
     let menu_props_fallback = initial.clone();
     let file_properties_item = append_menu_item_with_icon(
@@ -454,7 +471,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Propriedades",
         move || {
             dispatch_ui_command(
-                &active_controller(&menu_props_manager, &menu_props_fallback),
+                active_controller(&menu_props_manager, &menu_props_fallback),
                 UiCommand::ShowDocumentProperties,
                 None,
             );
@@ -469,7 +486,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Fechar documento",
         move || {
             dispatch_ui_command(
-                &active_controller(&file_close_manager, &file_close_fallback),
+                active_controller(&file_close_manager, &file_close_fallback),
                 UiCommand::CloseActiveDocument,
                 None,
             );
@@ -484,7 +501,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         menu_shortcuts.get("focus_search").map(String::as_str),
         move || {
             dispatch_ui_command(
-                &active_controller(&menu_search_manager, &menu_search_fallback),
+                active_controller(&menu_search_manager, &menu_search_fallback),
                 UiCommand::FocusSearch,
                 None,
             );
@@ -546,7 +563,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Pular para página...",
         move || {
             dispatch_ui_command(
-                &active_controller(&jump_page_manager, &jump_page_fallback),
+                active_controller(&jump_page_manager, &jump_page_fallback),
                 UiCommand::JumpToPage,
                 None,
             );
@@ -558,7 +575,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let view_sidebar_item =
         append_menu_item(&view_menu_box, "Alternar painel lateral", move || {
             dispatch_ui_command(
-                &menu_sidebar_controller,
+                menu_sidebar_controller.clone(),
                 UiCommand::ToggleSidebar,
                 Some(&menu_sidebar),
             );
@@ -576,7 +593,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         menu_shortcuts.get("toggle_fullscreen").map(String::as_str),
         move || {
             dispatch_ui_command(
-                &active_controller(&view_fullscreen_manager, &view_fullscreen_fallback),
+                active_controller(&view_fullscreen_manager, &view_fullscreen_fallback),
                 UiCommand::ToggleFullscreen,
                 None,
             );
@@ -592,7 +609,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             .map(String::as_str),
         move || {
             dispatch_ui_command(
-                &active_controller(&view_presentation_manager, &view_presentation_fallback),
+                active_controller(&view_presentation_manager, &view_presentation_fallback),
                 UiCommand::TogglePresentation,
                 None,
             );
@@ -609,12 +626,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Página única",
         move || {
             let controller = active_controller(&layout_single_manager, &layout_single_fallback);
-            let mut state = controller.state.borrow_mut();
-            state.layout_mode = crate::viewer_state::LayoutMode::SinglePage;
-            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
-                state.split_mode = crate::viewer_state::SplitViewMode::Off;
-                state.split_secondary_page_index = state.page_index;
-            }
+            controller.set_layout_mode(crate::viewer_state::LayoutMode::SinglePage);
         },
     );
     let layout_cont_manager = tab_manager.clone();
@@ -625,12 +637,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Contínuo",
         move || {
             let controller = active_controller(&layout_cont_manager, &layout_cont_fallback);
-            let mut state = controller.state.borrow_mut();
-            state.layout_mode = crate::viewer_state::LayoutMode::Continuous;
-            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
-                state.split_mode = crate::viewer_state::SplitViewMode::Off;
-                state.split_secondary_page_index = state.page_index;
-            }
+            controller.set_layout_mode(crate::viewer_state::LayoutMode::Continuous);
         },
     );
     let layout_two_manager = tab_manager.clone();
@@ -641,12 +648,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Duas páginas",
         move || {
             let controller = active_controller(&layout_two_manager, &layout_two_fallback);
-            let mut state = controller.state.borrow_mut();
-            state.layout_mode = crate::viewer_state::LayoutMode::TwoPage;
-            if state.split_mode != crate::viewer_state::SplitViewMode::Off {
-                state.split_mode = crate::viewer_state::SplitViewMode::Off;
-                state.split_secondary_page_index = state.page_index;
-            }
+            controller.set_layout_mode(crate::viewer_state::LayoutMode::TwoPage);
         },
     );
     append_menu_separator(&view_menu_box);
@@ -670,7 +672,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             label,
             move || {
                 dispatch_ui_command(
-                    &active_controller(&manager, &fallback),
+                    active_controller(&manager, &fallback),
                     UiCommand::ZoomPreset(scale),
                     None,
                 );
@@ -686,7 +688,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Ajustar à largura",
         move || {
             dispatch_ui_command(
-                &active_controller(&fit_w_manager, &fit_w_fallback),
+                active_controller(&fit_w_manager, &fit_w_fallback),
                 UiCommand::FitWidth,
                 None,
             );
@@ -700,7 +702,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Ajustar à página",
         move || {
             dispatch_ui_command(
-                &active_controller(&fit_p_manager, &fit_p_fallback),
+                active_controller(&fit_p_manager, &fit_p_fallback),
                 UiCommand::FitPage,
                 None,
             );
@@ -711,7 +713,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let view_split_horizontal_item =
         append_menu_item(&view_menu_box, "Dividir horizontalmente", move || {
             dispatch_ui_command(
-                &active_controller(
+                active_controller(
                     &view_split_horizontal_manager,
                     &view_split_horizontal_fallback,
                 ),
@@ -724,7 +726,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let view_split_vertical_item =
         append_menu_item(&view_menu_box, "Dividir verticalmente", move || {
             dispatch_ui_command(
-                &active_controller(&view_split_vertical_manager, &view_split_vertical_fallback),
+                active_controller(&view_split_vertical_manager, &view_split_vertical_fallback),
                 UiCommand::ToggleSplitViewVertical,
                 None,
             );
@@ -733,7 +735,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let view_close_split_fallback = initial.clone();
     let view_close_split_item = append_menu_item(&view_menu_box, "Fechar divisão", move || {
         dispatch_ui_command(
-            &active_controller(&view_close_split_manager, &view_close_split_fallback),
+            active_controller(&view_close_split_manager, &view_close_split_fallback),
             UiCommand::CloseSplitView,
             None,
         );
@@ -743,7 +745,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let view_sync_split_item =
         append_menu_item(&view_menu_box, "Sincronizar painéis", move || {
             dispatch_ui_command(
-                &active_controller(&view_sync_split_manager, &view_sync_split_fallback),
+                active_controller(&view_sync_split_manager, &view_sync_split_fallback),
                 UiCommand::ToggleSplitSync,
                 None,
             );
@@ -807,7 +809,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Alternar favorito do documento",
         move || {
             dispatch_ui_command(
-                &active_controller(&menu_favorite_manager, &menu_favorite_fallback),
+                active_controller(&menu_favorite_manager, &menu_favorite_fallback),
                 UiCommand::ToggleFavoriteDocument,
                 None,
             );
@@ -820,7 +822,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         "Alternar marcador da página",
         move || {
             dispatch_ui_command(
-                &active_controller(&menu_page_bookmark_manager, &menu_page_bookmark_fallback),
+                active_controller(&menu_page_bookmark_manager, &menu_page_bookmark_fallback),
                 UiCommand::ToggleCurrentPageBookmark,
                 None,
             );
@@ -831,7 +833,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let menu_settings_fallback = initial.clone();
     let help_settings_item = append_menu_item(&help_menu_box, "Configurações", move || {
         dispatch_ui_command(
-            &active_controller(&menu_settings_manager, &menu_settings_fallback),
+            active_controller(&menu_settings_manager, &menu_settings_fallback),
             UiCommand::OpenSettingsDialog,
             None,
         );
@@ -840,7 +842,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let menu_about_fallback = initial.clone();
     let help_about_item = append_menu_item(&help_menu_box, "Sobre", move || {
         dispatch_ui_command(
-            &active_controller(&menu_about_manager, &menu_about_fallback),
+            active_controller(&menu_about_manager, &menu_about_fallback),
             UiCommand::ShowAbout,
             None,
         );
@@ -1005,7 +1007,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let fullscreen_fallback = initial.clone();
     fullscreen_button.connect_clicked(move |_| {
         dispatch_ui_command(
-            &active_controller(&fullscreen_manager, &fullscreen_fallback),
+            active_controller(&fullscreen_manager, &fullscreen_fallback),
             UiCommand::ToggleFullscreen,
             None,
         );
@@ -1014,7 +1016,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let properties_fallback = initial.clone();
     properties_button.connect_clicked(move |_| {
         dispatch_ui_command(
-            &active_controller(&properties_manager, &properties_fallback),
+            active_controller(&properties_manager, &properties_fallback),
             UiCommand::ShowDocumentProperties,
             None,
         );
@@ -1023,7 +1025,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let presentation_fallback = initial.clone();
     presentation_button.connect_clicked(move |_| {
         dispatch_ui_command(
-            &active_controller(&presentation_manager, &presentation_fallback),
+            active_controller(&presentation_manager, &presentation_fallback),
             UiCommand::TogglePresentation,
             None,
         );
@@ -1181,6 +1183,10 @@ pub(crate) fn create_document_controller(
     drawing_area.set_content_height(820);
     drawing_area.set_hexpand(true);
     drawing_area.set_vexpand(true);
+    // The keyboard shortcuts (PageDown, +/-, f, g, ...) are handled by a
+    // key controller attached to this area, so it must be able to take
+    // keyboard focus — otherwise no shortcut ever fires.
+    drawing_area.set_focusable(true);
     let current_surface = Rc::new(RefCell::new(None::<ImageSurface>));
     let draw_surface = Rc::clone(&current_surface);
     let scrolled = gtk::ScrolledWindow::builder()
@@ -1200,6 +1206,7 @@ pub(crate) fn create_document_controller(
 
     let (search_sender, search_receiver) = std::sync::mpsc::channel();
     let (search_progress_sender, search_progress_receiver) = std::sync::mpsc::sync_channel(1);
+    let (page_sizes_sender, page_sizes_receiver) = std::sync::mpsc::channel();
 
     let controller = Rc::new(ViewerController {
         app: app.clone(),
@@ -1248,7 +1255,28 @@ pub(crate) fn create_document_controller(
         search_progress_sender,
         search_progress_receiver: Rc::new(RefCell::new(search_progress_receiver)),
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        page_sizes_sender,
+        page_sizes_receiver: Rc::new(RefCell::new(page_sizes_receiver)),
     });
+
+    // Clicking the page must give the canvas keyboard focus: a focusable
+    // DrawingArea only takes focus on click while nothing else has it, so
+    // after using a toolbar button the shortcuts (PageDown, +, ...) went
+    // dead until the user clicked somewhere else. An explicit grab_focus()
+    // is needed (focus-on-click alone does not focus this widget), but
+    // focusing the huge canvas makes the ScrolledWindow scroll it to
+    // "reveal" the focused widget, jumping the view a page back — so the
+    // scroll position is saved and restored around the focus grab.
+    let focus_click = gtk::GestureClick::new();
+    let focus_area = drawing_area.clone();
+    let focus_scrolled = controller.scrolled.clone();
+    focus_click.connect_pressed(move |_, _, _, _| {
+        let adjustment = focus_scrolled.vadjustment();
+        let value = adjustment.value();
+        focus_area.grab_focus();
+        adjustment.set_value(value);
+    });
+    drawing_area.add_controller(focus_click);
 
     for percentage in [25, 50, 75, 100, 125, 150, 200, 300, 400] {
         let controller = Rc::downgrade(&controller);
@@ -1296,6 +1324,7 @@ pub(crate) fn create_document_controller(
             let current_page = state.page_index;
             let highlights = state.search_highlights.clone();
             let page_height_points = state.page_height_points.max(1.0);
+            let page_sizes = state.page_sizes.clone();
             let fallback_surface = draw_surface.borrow().as_ref().cloned();
             let estimated_width = if state.page_width_points > 0.0 {
                 (state.page_width_points * scale).max(1.0)
@@ -1319,21 +1348,52 @@ pub(crate) fn create_document_controller(
             drop(state);
 
             if page_count > 0 {
-                let page_gap = CONTINUOUS_PAGE_GAP;
-                let top_margin = CONTINUOUS_TOP_MARGIN;
                 let side_margin = CONTINUOUS_SIDE_MARGIN;
-                let page_width = estimated_width;
-                let page_height = estimated_height;
-                let page_stride = page_height + page_gap;
-                let x = ((f64::from(width) - page_width) / 2.0).max(side_margin);
-
-                let first_page = ((view_top - top_margin) / page_stride).floor() as i32 - 2;
-                let last_page = ((view_bottom - top_margin) / page_stride).ceil() as i32 + 2;
-                let start_page = first_page.clamp(0, page_count - 1);
-                let end_page = last_page.clamp(0, page_count - 1);
+                // Per-page geometry (M1): each page's top and size come from
+                // the sizes table when available; uniform estimates are the
+                // fallback while the table loads, so a short page no longer
+                // pushes the next one down and the last page stays reachable.
+                let tops = continuous_page_tops(
+                    &page_sizes,
+                    page_height_points,
+                    page_count,
+                    scale,
+                    rotation,
+                );
+                let page_dimensions = |page_index: i32| -> (f64, f64) {
+                    if let Some((width_points, height_points)) =
+                        page_sizes.get(page_index.max(0) as usize)
+                    {
+                        let (rotated_width, rotated_height) =
+                            rotated_size(*width_points, *height_points, rotation);
+                        (
+                            (rotated_width * scale).max(1.0),
+                            (rotated_height * scale).max(1.0),
+                        )
+                    } else {
+                        (estimated_width, estimated_height)
+                    }
+                };
+                let first_page = tops
+                    .iter()
+                    .enumerate()
+                    .find(|(index, top)| **top + page_dimensions(*index as i32).1 >= view_top)
+                    .map(|(index, _)| index as i32)
+                    .unwrap_or(0);
+                let last_page = tops
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, top)| **top <= view_bottom)
+                    .map(|(index, _)| index as i32)
+                    .unwrap_or(page_count - 1);
+                let start_page = (first_page - 1).clamp(0, page_count - 1);
+                let end_page = (last_page + 1).clamp(0, page_count - 1);
 
                 for page_index in start_page..=end_page {
-                    let y = top_margin + f64::from(page_index) * (page_height + page_gap);
+                    let y = tops[page_index as usize];
+                    let (page_width, page_height) = page_dimensions(page_index);
+                    let x = ((f64::from(width) - page_width) / 2.0).max(side_margin);
                     context.set_source_rgba(0.0, 0.0, 0.0, 0.12);
                     context.rectangle(x + 4.0, y + 6.0, page_width, page_height);
                     let _ = context.fill();
@@ -1345,10 +1405,16 @@ pub(crate) fn create_document_controller(
                     context.set_line_width(1.0);
                     let _ = context.stroke();
 
+                    let key_scale = crate::rendering::effective_scale_for_page(
+                        &draw_controller,
+                        page_index,
+                        scale,
+                        rotation,
+                    );
                     let key = crate::viewer_state::RenderKey::new(
                         path.clone(),
                         page_index,
-                        scale,
+                        key_scale,
                         rotation,
                     );
                     let page_surface = draw_controller
@@ -1363,6 +1429,8 @@ pub(crate) fn create_document_controller(
                                 None
                             }
                         });
+                    if page_index == current_page {
+                    }
                     if let Some(surface) = page_surface {
                         let surface_width = f64::from(surface.width());
                         let surface_height = f64::from(surface.height());
@@ -1408,20 +1476,22 @@ pub(crate) fn create_document_controller(
                 }
             };
             for page_index in pages {
-                let key = crate::viewer_state::RenderKey::new(
-                    path.clone(),
+                // B52: O(1) lookup by key instead of cloning the whole cache
+                // and scanning it on every frame. The key uses the effective
+                // scale the engine actually rendered at (B57).
+                let key_scale = crate::rendering::effective_scale_for_page(
+                    &draw_controller,
                     page_index,
                     state.scale,
                     state.rotation,
                 );
-                let cached = draw_controller
-                    .cache
-                    .borrow()
-                    .snapshot()
-                    .into_iter()
-                    .find(|(cached_key, _)| *cached_key == key)
-                    .map(|(_, surface)| surface);
-                if let Some(surface) = cached {
+                let key = crate::viewer_state::RenderKey::new(
+                    path.clone(),
+                    page_index,
+                    key_scale,
+                    state.rotation,
+                );
+                if let Some(surface) = draw_controller.cache.borrow_mut().get(&key).cloned() {
                     page_surfaces.push((page_index, surface));
                 }
             }
@@ -1564,17 +1634,21 @@ pub(crate) fn create_document_controller(
             let Some(continuous_sync_controller) = continuous_sync_controller.upgrade() else {
                 return;
             };
-            let (layout_mode, page_count, page_height_points, scale, current_page) = {
+            let (layout_mode, page_count, page_height_points, scale, rotation, current_page, page_sizes) = {
                 let state = continuous_sync_controller.state.borrow();
                 (
                     state.layout_mode,
                     state.page_count,
                     state.page_height_points,
                     state.scale,
+                    state.rotation,
                     state.page_index,
+                    state.page_sizes.clone(),
                 )
             };
-            if layout_mode != LayoutMode::Continuous || page_count <= 0 || page_height_points <= 0.0
+            if layout_mode != LayoutMode::Continuous
+                || page_count <= 0
+                || (page_height_points <= 0.0 && page_sizes.is_empty())
             {
                 return;
             }
@@ -1585,12 +1659,16 @@ pub(crate) fn create_document_controller(
                 .as_ref()
                 .map(|surface| f64::from(surface.height()) / scale.max(0.1))
                 .unwrap_or(page_height_points);
-            let target_page = continuous_page_at_offset(
+            // Per-page offsets (M1): with heterogeneous pages the uniform
+            // stride picks the wrong page and can never reach the last one.
+            let target_page = continuous_page_at_offset_for_sizes(
                 adjustment.value(),
                 adjustment.page_size(),
+                &page_sizes,
                 fallback_height_points,
-                scale,
                 page_count,
+                scale,
+                rotation,
             );
             if target_page != current_page {
                 continuous_sync_controller.navigate_to(target_page);
@@ -1773,30 +1851,10 @@ pub(crate) fn create_document_controller(
         let Some(layout_controller) = layout_controller.upgrade() else {
             return;
         };
-        let mut state = layout_controller.state.borrow_mut();
-        state.layout_mode = state.layout_mode.next();
-        let layout_mode = state.layout_mode;
-        let current_page = state.page_index;
-        let page_height_points = state.page_height_points;
-        let scale = state.scale;
-        drop(state);
-        layout_controller.sync_layout_toggle_label();
-        crate::rendering::update_canvas_size(&layout_controller);
-        let weak_controller = Rc::downgrade(&layout_controller);
-        gtk::glib::idle_add_local_once(move || {
-            let Some(controller) = weak_controller.upgrade() else {
-                return;
-            };
-            let adjustment = controller.scrolled.vadjustment();
-            if layout_mode == LayoutMode::Continuous && page_height_points > 0.0 {
-                let target = continuous_page_top(current_page, page_height_points, scale);
-                let lower = adjustment.lower();
-                let max_value = (adjustment.upper() - adjustment.page_size()).max(lower);
-                adjustment.set_value(target.clamp(lower, max_value));
-            } else {
-                adjustment.set_value(adjustment.lower());
-            }
-        });
+        // The unified switch resizes the canvas, positions the scroll and
+        // renders the pages that become visible (B7, B49).
+        let next_mode = layout_controller.state.borrow().layout_mode.next();
+        layout_controller.set_layout_mode(next_mode);
     });
     let rotate_left_controller = Rc::downgrade(&controller);
     rotate_left.connect_clicked(move |_| {

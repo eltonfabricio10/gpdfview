@@ -44,6 +44,104 @@ pub(crate) fn continuous_page_stride(page_height_points: f64, scale: f64) -> f64
     (page_height_points.max(1.0) * scale.max(0.1)) + CONTINUOUS_PAGE_GAP
 }
 
+/// Rotated page dimensions: 90°/270° swap width and height.
+pub(crate) fn rotated_size(width_points: f64, height_points: f64, rotation: i32) -> (f64, f64) {
+    match rotation.rem_euclid(360) {
+        90 | 270 => (height_points, width_points),
+        _ => (width_points, height_points),
+    }
+}
+
+/// Top offset (in pixels) of each page in continuous mode, from the per-page
+/// sizes table (unrotated points). Falls back to a uniform height when the
+/// table is missing or does not cover every page.
+pub(crate) fn continuous_page_tops(
+    sizes: &[(f64, f64)],
+    fallback_height_points: f64,
+    page_count: i32,
+    scale: f64,
+    rotation: i32,
+) -> Vec<f64> {
+    let mut tops = Vec::with_capacity(page_count.max(0) as usize);
+    let mut top = CONTINUOUS_TOP_MARGIN;
+    for index in 0..page_count {
+        tops.push(top);
+        let height = if (index as usize) < sizes.len() {
+            let (_, height_points) = rotated_size(sizes[index as usize].0, sizes[index as usize].1, rotation);
+            (height_points.max(1.0) * scale.max(0.1)).max(1.0)
+        } else {
+            (fallback_height_points.max(1.0) * scale.max(0.1)).max(1.0)
+        };
+        top += height + CONTINUOUS_PAGE_GAP;
+    }
+    tops
+}
+
+pub(crate) fn continuous_page_top_for_sizes(
+    page_index: i32,
+    sizes: &[(f64, f64)],
+    fallback_height_points: f64,
+    page_count: i32,
+    scale: f64,
+    rotation: i32,
+) -> f64 {
+    let tops = continuous_page_tops(sizes, fallback_height_points, page_count, scale, rotation);
+    tops.get(page_index.max(0) as usize)
+        .copied()
+        .unwrap_or(CONTINUOUS_TOP_MARGIN)
+}
+
+pub(crate) fn continuous_page_at_offset_for_sizes(
+    scroll_offset: f64,
+    viewport_height: f64,
+    sizes: &[(f64, f64)],
+    fallback_height_points: f64,
+    page_count: i32,
+    scale: f64,
+    rotation: i32,
+) -> i32 {
+    if page_count <= 0 {
+        return 0;
+    }
+    let viewport_center = scroll_offset.max(0.0) + viewport_height.max(0.0) * 0.5;
+    let tops = continuous_page_tops(sizes, fallback_height_points, page_count, scale, rotation);
+    let mut selected = 0;
+    for (index, top) in tops.iter().enumerate() {
+        if viewport_center >= *top {
+            selected = index as i32;
+        } else {
+            break;
+        }
+    }
+    selected.clamp(0, page_count - 1)
+}
+
+pub(crate) fn continuous_content_height_for_sizes(
+    sizes: &[(f64, f64)],
+    fallback_height_points: f64,
+    page_count: i32,
+    scale: f64,
+    rotation: i32,
+) -> i32 {
+    let page_count = page_count.max(1);
+    if sizes.is_empty() {
+        return continuous_content_height(
+            (fallback_height_points.max(1.0) * scale.max(0.1)) as i32,
+            page_count,
+        );
+    }
+    let tops = continuous_page_tops(sizes, fallback_height_points, page_count, scale, rotation);
+    let last_top = tops.last().copied().unwrap_or(CONTINUOUS_TOP_MARGIN);
+    let last_height = if ((page_count - 1) as usize) < sizes.len() {
+        let (_, height_points) =
+            rotated_size(sizes[(page_count - 1) as usize].0, sizes[(page_count - 1) as usize].1, rotation);
+        (height_points.max(1.0) * scale.max(0.1)).max(1.0)
+    } else {
+        fallback_height_points.max(1.0) * scale.max(0.1)
+    };
+    (last_top + last_height + CONTINUOUS_BOTTOM_MARGIN).ceil() as i32
+}
+
 pub(crate) fn continuous_page_top(page_index: i32, page_height_points: f64, scale: f64) -> f64 {
     CONTINUOUS_TOP_MARGIN
         + f64::from(page_index.max(0)) * continuous_page_stride(page_height_points, scale)
@@ -77,7 +175,12 @@ pub(crate) fn continuous_content_height(page_height_px: i32, page_count: i32) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{continuous_page_at_offset, CONTINUOUS_TOP_MARGIN};
+    use super::{
+        continuous_content_height, continuous_content_height_for_sizes,
+        continuous_page_at_offset, continuous_page_at_offset_for_sizes, continuous_page_top,
+        continuous_page_top_for_sizes, continuous_page_tops, rotated_size,
+        CONTINUOUS_TOP_MARGIN,
+    };
 
     #[test]
     fn continuous_page_uses_viewport_center_for_selection() {
@@ -85,6 +188,57 @@ mod tests {
         assert_eq!(
             continuous_page_at_offset(CONTINUOUS_TOP_MARGIN + 500.0, 300.0, 600.0, 1.0, 4,),
             1
+        );
+    }
+
+    #[test]
+    fn heterogeneous_page_sizes_keep_each_page_offset_correct() {
+        // Pages of 100, 200 and 50 points at scale 2: tops must follow the
+        // accumulated heights, so a short page does not push the next one
+        // too far down (and a tall page does not hide the next one).
+        let sizes = [(100.0, 100.0), (100.0, 200.0), (100.0, 50.0)];
+        let tops = continuous_page_tops(&sizes, 100.0, 3, 2.0, 0);
+        assert_eq!(tops, vec![24.0, 254.0, 684.0]);
+        assert_eq!(
+            continuous_page_top_for_sizes(2, &sizes, 100.0, 3, 2.0, 0),
+            684.0
+        );
+        assert_eq!(
+            continuous_content_height_for_sizes(&sizes, 100.0, 3, 2.0, 0),
+            808
+        );
+        // Viewport centered on the tall middle page selects it.
+        assert_eq!(
+            continuous_page_at_offset_for_sizes(300.0, 200.0, &sizes, 100.0, 3, 2.0, 0),
+            1
+        );
+        // Scrolled to the end, the last (short) page is selected.
+        assert_eq!(
+            continuous_page_at_offset_for_sizes(700.0, 200.0, &sizes, 100.0, 3, 2.0, 0),
+            2
+        );
+    }
+
+    #[test]
+    fn rotation_swaps_dimensions_for_continuous_geometry() {
+        assert_eq!(rotated_size(100.0, 200.0, 0), (100.0, 200.0));
+        assert_eq!(rotated_size(100.0, 200.0, 90), (200.0, 100.0));
+        assert_eq!(rotated_size(100.0, 200.0, 270), (200.0, 100.0));
+        assert_eq!(rotated_size(100.0, 200.0, 180), (100.0, 200.0));
+    }
+
+    #[test]
+    fn sizes_geometry_matches_uniform_geometry_for_uniform_documents() {
+        let sizes = [(100.0, 300.0); 4];
+        for index in 0..4 {
+            assert_eq!(
+                continuous_page_top_for_sizes(index, &sizes, 300.0, 4, 1.0, 0),
+                continuous_page_top(index, 300.0, 1.0)
+            );
+        }
+        assert_eq!(
+            continuous_content_height_for_sizes(&sizes, 300.0, 4, 1.0, 0),
+            continuous_content_height(300, 4)
         );
     }
 }

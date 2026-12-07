@@ -102,6 +102,15 @@ pub struct ViewerState {
     pub search_highlights: Vec<(f64, f64, f64, f64)>,
     pub search_index: usize,
     pub pending_search_rect: Option<(f64, f64, f64, f64)>,
+    /// Unrotated page sizes (width, height) in points, in document order.
+    /// Loaded in the background right after opening; continuous mode uses
+    /// them for per-page geometry instead of assuming a uniform height.
+    /// Empty until the background load finishes.
+    pub page_sizes: Vec<(f64, f64)>,
+    /// (mtime seconds, file size) of the open file when the cache was last
+    /// validated. A mismatch means the file changed on disk and every
+    /// cached render must be discarded.
+    pub cache_fingerprint: Option<(u64, u64)>,
 }
 
 impl ViewerState {

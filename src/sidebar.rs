@@ -4,9 +4,8 @@ use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,44 +29,122 @@ const THUMBNAIL_WINDOW_SIZE: i32 = 9;
 struct ThumbnailWindowState {
     start: Cell<i32>,
     path: RefCell<Option<PathBuf>>,
+    rotation: Cell<i32>,
+    /// Set by the window-shift buttons: the next repopulation keeps the
+    /// explicitly chosen window instead of recentering on the current page.
+    /// Consumed (cleared) by the first repopulation that sees it.
+    suppress_recenter_once: Cell<bool>,
+}
+
+/// Pure window arithmetic, so the sticky-window rule can be unit-tested:
+/// the window only moves when the current page falls outside it, when the
+/// document or its rotation changes, or when the user explicitly moved it
+/// (suppress_recenter).
+fn thumbnail_window_start(
+    current_start: i32,
+    current_page: i32,
+    page_count: i32,
+    path_changed: bool,
+    rotation_changed: bool,
+    suppress_recenter: bool,
+) -> i32 {
+    if page_count <= 0 {
+        return 0;
+    }
+    let max_start = (page_count - 1).max(0);
+    let start = if path_changed || rotation_changed {
+        current_page
+    } else if suppress_recenter {
+        current_start
+    } else if current_page < current_start
+        || current_page >= current_start + THUMBNAIL_WINDOW_SIZE
+    {
+        current_page
+    } else {
+        current_start
+    };
+    start.clamp(0, max_start)
 }
 
 #[derive(Clone)]
 struct ThumbnailContext {
     cache: Rc<RefCell<LruCache<RenderKey, gtk4::cairo::ImageSurface>>>,
     generation: Arc<AtomicU64>,
-    workers: Arc<AtomicUsize>,
+    workers: Arc<ThumbnailWorkerPool>,
     window_state: Rc<ThumbnailWindowState>,
     previous_button: gtk4::Button,
     next_button: gtk4::Button,
+    last_sizing: Rc<Cell<Option<ThumbnailSizing>>>,
+    last_current_page: Rc<Cell<i32>>,
+    /// Start of the window the FlowBox was last built with. The stored
+    /// window start (`window_state.start`) is updated by
+    /// `shift_thumbnail_window` BEFORE repopulating, so comparing the
+    /// computed start against it is always false and the buttons never
+    /// rebuild (B32). Comparing against the built window detects both an
+    /// explicit shift and a recenter when the page leaves the window.
+    last_window_start: Rc<Cell<i32>>,
 }
 
-struct ThumbnailWorkerPermit(Arc<AtomicUsize>);
+/// At most MAX_THUMBNAIL_WORKERS thumbnail renders run at once. Threads
+/// wait on a condition variable instead of busy-waiting (M5).
+struct ThumbnailWorkerPool {
+    active: Mutex<usize>,
+    available: Condvar,
+}
 
-impl Drop for ThumbnailWorkerPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl ThumbnailWorkerPool {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
     }
-}
 
-fn acquire_thumbnail_worker(
-    active_workers: Arc<AtomicUsize>,
-    generation: &AtomicU64,
-    generation_id: u64,
-) -> Option<ThumbnailWorkerPermit> {
-    loop {
+    /// Waits for a free slot without spinning. Returns None when the
+    /// generation changed while waiting (the thumbnails are obsolete).
+    fn acquire(
+        self: &Arc<Self>,
+        generation: &AtomicU64,
+        generation_id: u64,
+    ) -> Option<ThumbnailWorkerPermit> {
+        let mut active = self.active.lock().ok()?;
+        while *active >= MAX_THUMBNAIL_WORKERS {
+            if generation.load(Ordering::Relaxed) != generation_id {
+                return None;
+            }
+            active = self.available.wait(active).ok()?;
+        }
         if generation.load(Ordering::Relaxed) != generation_id {
             return None;
         }
-        let active = active_workers.load(Ordering::Acquire);
-        if active < MAX_THUMBNAIL_WORKERS
-            && active_workers
-                .compare_exchange(active, active + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            return Some(ThumbnailWorkerPermit(active_workers));
+        *active += 1;
+        Some(ThumbnailWorkerPermit {
+            pool: Arc::clone(self),
+        })
+    }
+
+    /// Wakes every thread waiting for a slot (called when a new generation
+    /// starts, so obsolete waits end instead of rendering stale pages).
+    fn cancel_all(&self) {
+        self.available.notify_all();
+    }
+
+    fn release(&self) {
+        if let Ok(mut active) = self.active.lock() {
+            *active = active.saturating_sub(1);
         }
-        thread::sleep(Duration::from_millis(10));
+        self.available.notify_one();
+    }
+}
+
+// The permit returns its slot to the pool when the worker thread ends.
+struct ThumbnailWorkerPermit {
+    pool: Arc<ThumbnailWorkerPool>,
+}
+
+impl Drop for ThumbnailWorkerPermit {
+    fn drop(&mut self) {
+        self.pool.release();
     }
 }
 
@@ -78,7 +155,7 @@ struct ThumbnailPixels {
     pixels: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ThumbnailSizing {
     frame_width: i32,
     frame_height: i32,
@@ -185,6 +262,7 @@ fn thumbnail_surface_for_page(
     thumbnail_cache.borrow_mut().get(key).cloned()
 }
 
+#[allow(deprecated)]
 fn build_page_thumbnail_button(
     controller: &ViewerController,
     thumbnail: &ThumbnailContext,
@@ -272,8 +350,10 @@ fn build_page_thumbnail_button(
             if thread::Builder::new()
                 .name("gpdfview-thumbnail".into())
                 .spawn(move || {
-                    let Some(_worker_permit) = acquire_thumbnail_worker(
-                        workers_for_worker,
+                    // Waits for a free worker slot without spinning; gives
+                    // up when a newer generation made this thumbnail
+                    // obsolete (M5).
+                    let Some(_worker_permit) = workers_for_worker.acquire(
                         &generation_for_worker,
                         generation_id,
                     ) else {
@@ -303,7 +383,14 @@ fn build_page_thumbnail_button(
                 })
                 .is_ok()
             {
+                let timeout_generation = thumbnail.generation.clone();
                 gtk4::glib::timeout_add_local(Duration::from_millis(20), move || {
+                    // B48: a thumbnail that finished after a newer
+                    // repopulation started must not paint into the new
+                    // window — its page may not even be visible anymore.
+                    if timeout_generation.load(Ordering::Relaxed) != generation_id {
+                        return ControlFlow::Break;
+                    }
                     match receiver.try_recv() {
                         Ok(Ok(pixels)) => {
                             let bytes = pixels.pixels.len();
@@ -348,6 +435,9 @@ fn build_page_thumbnail_button(
     content.append(&preview);
     content.append(&page_label);
     page_button.set_child(Some(&content));
+    unsafe {
+        page_button.set_data("page-index", page_index);
+    }
 
     if is_current {
         page_button.add_css_class("suggested-action");
@@ -362,50 +452,114 @@ fn build_page_thumbnail_button(
     page_button
 }
 
+/// Moves only the "current page" highlight between the thumbnail buttons
+/// and scrolls to it, without rebuilding the window or re-rendering
+/// anything. Used when a navigation did not move the window (B8).
+#[allow(deprecated)]
+fn refresh_thumbnail_current(pages_flow: &gtk4::FlowBox, start: i32, current_page: i32) {
+    let mut child = pages_flow.first_child();
+    while let Some(flow_child) = child {
+        child = flow_child.next_sibling();
+        let Some(button) = flow_child
+            .downcast::<gtk4::FlowBoxChild>()
+            .ok()
+            .and_then(|flow_child| flow_child.child())
+            .and_then(|child| child.downcast::<gtk4::Button>().ok())
+        else {
+            continue;
+        };
+        let page = unsafe {
+            button
+                .data::<i32>("page-index")
+                .map(|page| *page.as_ptr())
+                .unwrap_or(-1)
+        };
+        if page == current_page {
+            button.add_css_class("suggested-action");
+        } else {
+            button.remove_css_class("suggested-action");
+        }
+    }
+    if current_page >= start && current_page < start + THUMBNAIL_WINDOW_SIZE {
+        smooth_scroll_to_thumbnail(pages_flow, start, current_page);
+    }
+}
+
 fn populate_pages_flow(
     pages_flow: &gtk4::FlowBox,
     controller: &ViewerController,
     thumbnail: &ThumbnailContext,
 ) {
-    let generation_id = thumbnail.generation.fetch_add(1, Ordering::Relaxed) + 1;
-    while let Some(child) = pages_flow.first_child() {
-        pages_flow.remove(&child);
-    }
-
     let state = controller.state.borrow();
     let page_count = state.page_count;
     let current_page = state.page_index;
     let path = state.path.clone();
+    let rotation = state.rotation;
     drop(state);
 
-    let start = {
-        let mut window = thumbnail.window_state.path.borrow_mut();
-        let path_changed = *window != path;
+    // The window only moves when the document or its rotation changed, when
+    // the current page falls outside it, or when the user explicitly moved
+    // it with the window buttons (B32). Otherwise the buttons stay put and
+    // only the highlight moves — no re-parse, no rebuild (B8).
+    let (path_changed, rotation_changed, suppress) = {
+        let mut window_path = thumbnail.window_state.path.borrow_mut();
+        let path_changed = *window_path != path;
         if path_changed {
-            *window = path.clone();
+            *window_path = path.clone();
         }
-        // Always recenter the thumbnail window on the current page so
-        // the clicked page is always visible.
-        let max_start = (page_count - 1).max(0);
-        let centered = page_range_for_sidebar(page_count, current_page)
-            .first()
-            .copied()
-            .unwrap_or(0)
-            .clamp(0, max_start);
-        thumbnail.window_state.start.set(centered);
-        let start = thumbnail.window_state.start.get().clamp(0, max_start);
-        thumbnail.window_state.start.set(start);
-        start
+        let rotation_changed = thumbnail.window_state.rotation.get() != rotation;
+        if rotation_changed {
+            thumbnail.window_state.rotation.set(rotation);
+        }
+        let suppress = thumbnail
+            .window_state
+            .suppress_recenter_once
+            .replace(false);
+        (path_changed, rotation_changed, suppress)
     };
+    let start = thumbnail_window_start(
+        thumbnail.window_state.start.get(),
+        current_page,
+        page_count,
+        path_changed,
+        rotation_changed,
+        suppress,
+    );
+    let window_changed = start != thumbnail.last_window_start.replace(start);
+    thumbnail.window_state.start.set(start);
+    let sizing = thumbnail_sizing_for_sidebar(sidebar_available_width(pages_flow));
+    let sizing_changed = thumbnail.last_sizing.replace(Some(sizing)) != Some(sizing);
+    let current_changed = thumbnail.last_current_page.replace(current_page) != current_page;
+    let empty = pages_flow.first_child().is_none();
+
+    if path_changed || rotation_changed {
+        // A new document (or rotation) invalidates every in-flight
+        // thumbnail and wakes the workers waiting for a slot.
+        thumbnail.generation.fetch_add(1, Ordering::Relaxed);
+        thumbnail.workers.cancel_all();
+    }
+
+    let full_rebuild = empty || window_changed || sizing_changed || path_changed || rotation_changed;
+    if !full_rebuild {
+        if current_changed {
+            refresh_thumbnail_current(pages_flow, start, current_page);
+        }
+        return;
+    }
+
+    let generation_id = thumbnail.generation.fetch_add(1, Ordering::Relaxed) + 1;
+    thumbnail.workers.cancel_all();
+    while let Some(child) = pages_flow.first_child() {
+        pages_flow.remove(&child);
+    }
+
     let has_previous_window = start > 0;
     let has_next_window = start + THUMBNAIL_WINDOW_SIZE < page_count;
     thumbnail.previous_button.set_visible(has_previous_window);
     thumbnail.previous_button.set_sensitive(has_previous_window);
     thumbnail.next_button.set_visible(has_next_window);
     thumbnail.next_button.set_sensitive(has_next_window);
-    let visible_pages =
-        (start..(start + THUMBNAIL_WINDOW_SIZE).min(page_count)).collect::<Vec<_>>();
-    let sizing = thumbnail_sizing_for_sidebar(sidebar_available_width(pages_flow));
+    let visible_pages = page_range_for_sidebar(page_count, start);
     if visible_pages.is_empty() {
         let message = if path.is_some() {
             "Este PDF não contém páginas disponíveis."
@@ -447,7 +601,7 @@ fn populate_pages_flow(
         page_button.set_size_request(sizing.button_width, -1);
         pages_flow.insert(&page_button, -1);
     }
-    smooth_scroll_to_thumbnail(&pages_flow, start, current_page);
+    smooth_scroll_to_thumbnail(pages_flow, start, current_page);
 }
 
 #[allow(deprecated)]
@@ -456,6 +610,10 @@ fn smooth_scroll_to_thumbnail(
     start: i32,
     current_page: i32,
 ) {
+    // The thumbnails stack vertically: scroll the sidebar's vertical
+    // adjustment so the current page's thumbnail is visible. A pending
+    // scroll is coalesced — a new request restarts the animation instead
+    // of stacking timers.
     unsafe {
         pages_flow.set_data("smooth-scroll-start", start);
         pages_flow.set_data("smooth-scroll-page", current_page);
@@ -475,15 +633,18 @@ fn smooth_scroll_to_thumbnail(
                 .map(|p| *p.as_ptr())
                 .unwrap_or(false)
         };
-        if pending {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+        if !pending {
+            return ControlFlow::Break;
         }
-        unsafe { pages_flow.set_data("smooth-scroll-pending", true) };
+        unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
 
-        let target_index = (cp - s) as u32;
+        let target_index = cp - s;
+        if target_index < 0 {
+            return ControlFlow::Break;
+        }
         let mut child = pages_flow.first_child();
         let mut target_flow_child = None;
-        let mut idx = 0u32;
+        let mut idx = 0i32;
         while let Some(c) = child {
             if idx == target_index {
                 target_flow_child = c.downcast::<gtk4::FlowBoxChild>().ok();
@@ -493,34 +654,41 @@ fn smooth_scroll_to_thumbnail(
             child = c.next_sibling();
         }
         let Some(target_flow_child) = target_flow_child else {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
             return ControlFlow::Break;
         };
-        let Some(parent_widget) = target_flow_child.parent() else {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+        // The FlowBox lives inside the sidebar's ScrolledWindow.
+        let mut ancestor = pages_flow.clone().upcast::<gtk4::Widget>();
+        let mut scrolled = None;
+        while let Some(parent) = ancestor.parent() {
+            if let Ok(window) = parent.clone().downcast::<gtk4::ScrolledWindow>() {
+                scrolled = Some(window);
+                break;
+            }
+            ancestor = parent;
+        }
+        let Some(scrolled) = scrolled else {
             return ControlFlow::Break;
         };
-        let Ok(scrolled) = parent_widget
-            .clone()
-            .downcast::<gtk4::ScrolledWindow>()
-        else {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
-            return ControlFlow::Break;
-        };
-        let adjustment = scrolled.hadjustment();
+        let adjustment = scrolled.vadjustment();
 
-        let child_x = f64::from(target_flow_child.allocation().x());
-        if child_x == 0.0 {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
+        let child_y = f64::from(target_flow_child.allocation().y());
+        let child_height = f64::from(target_flow_child.allocation().height());
+        if child_y == 0.0 && child_height == 0.0 && target_index > 0 {
+            // Layout has not happened yet; retry on the next tick.
+            unsafe { pages_flow.set_data("smooth-scroll-pending", true) };
             return ControlFlow::Continue;
         }
 
-        let target_value = (child_x - adjustment.value())
-            .clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
+        let view_top = adjustment.value();
+        let view_bottom = view_top + adjustment.page_size();
+        if child_y >= view_top && child_y + child_height <= view_bottom {
+            return ControlFlow::Break;
+        }
+
+        let target_value = (child_y - 8.0).clamp(adjustment.lower(), adjustment.upper() - adjustment.page_size());
         let start_value = adjustment.value();
         let diff = target_value - start_value;
         if diff.abs() < 1.0 {
-            unsafe { pages_flow.set_data("smooth-scroll-pending", false) };
             return ControlFlow::Break;
         }
 
@@ -560,7 +728,37 @@ fn shift_thumbnail_window(
     let start = (thumbnail.window_state.start.get() + direction * THUMBNAIL_WINDOW_SIZE)
         .clamp(0, max_start);
     thumbnail.window_state.start.set(start);
+    // The next repopulation must keep this explicitly chosen window instead
+    // of recentering on the current page — otherwise the buttons are no-ops
+    // (B32).
+    thumbnail
+        .window_state
+        .suppress_recenter_once
+        .set(true);
     populate_pages_flow(pages_flow, controller, thumbnail);
+}
+
+/// Moves only the outline selection to the current page, without
+/// re-reading (and re-parsing) the document. Used on navigation when the
+/// document itself did not change (B8).
+#[allow(deprecated)]
+fn refresh_outline_current(list: &gtk4::ListBox, current_page: i32) {
+    let mut child = list.first_child();
+    while let Some(row) = child {
+        child = row.next_sibling();
+        let Ok(row) = row.clone().downcast::<gtk4::ListBoxRow>() else {
+            continue;
+        };
+        let page = unsafe {
+            row.data::<i32>("page-index")
+                .map(|page| *page.as_ptr())
+                .unwrap_or(-1)
+        };
+        if page == current_page {
+            list.select_row(Some(&row));
+            return;
+        }
+    }
 }
 
 fn populate_outline_list(
@@ -660,6 +858,10 @@ fn populate_outline_result(
             let manager = controller.tab_manager.clone();
             for entry in entries {
                 let row = gtk4::ListBoxRow::new();
+                #[allow(deprecated)]
+                unsafe {
+                    row.set_data("page-index", entry.page_index);
+                }
                 let button = gtk4::Button::new();
                 button.set_halign(gtk4::Align::Fill);
                 button.set_hexpand(true);
@@ -1084,10 +1286,13 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     let thumbnail_context = ThumbnailContext {
         cache: Rc::new(RefCell::new(LruCache::new(THUMBNAIL_CACHE_BYTES))),
         generation: Arc::new(AtomicU64::new(0)),
-        workers: Arc::new(AtomicUsize::new(0)),
+        workers: Arc::new(ThumbnailWorkerPool::new()),
         window_state: Rc::new(ThumbnailWindowState::default()),
         previous_button: previous_window_button.clone(),
         next_button: next_window_button.clone(),
+        last_sizing: Rc::new(Cell::new(None)),
+        last_current_page: Rc::new(Cell::new(-1)),
+        last_window_start: Rc::new(Cell::new(-1)),
     };
     populate_pages_flow(&pages_flow, &controller, &thumbnail_context);
     for (button, direction) in [(&previous_window_button, -1), (&next_window_button, 1)] {
@@ -1108,41 +1313,56 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     thumbnails_section.append(&pages_flow);
     sidebar.append(&thumbnails_section);
 
-    // Debounced resize: only rebuild when thumbnail sizing actually changes.
+    // Resize is event-driven: the sidebar lives in a GtkPaned whose
+    // position changes when the user drags the divider. A debounced
+    // rebuild follows the drag; no timer runs otherwise (B35).
     let resize_pages = pages_flow.clone();
     let resize_thumbnail = thumbnail_context.clone();
     let resize_manager = Rc::downgrade(&tab_manager);
-    let last_button_width = Rc::new(Cell::new(0));
-    let last_rebuild_at = Rc::new(RefCell::new(Instant::now()));
-    let last_rebuild_ref = last_rebuild_at.clone();
-    gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
-        let Some(manager) = resize_manager.upgrade() else {
-            return ControlFlow::Break;
-        };
-        let Some(controller) = manager.borrow().active_controller() else {
-            return ControlFlow::Continue;
-        };
-        if !resize_pages.is_visible() {
-            return ControlFlow::Continue;
+    let resize_pending = Rc::new(Cell::new(false));
+    let resize_wired = Rc::new(Cell::new(false));
+    pages_flow.connect_map(move |flow| {
+        if resize_wired.get() {
+            return;
         }
-
-        let current_width = sidebar_available_width(&resize_pages);
-        if current_width <= 0 {
-            return ControlFlow::Continue;
-        }
-        let sizing = thumbnail_sizing_for_sidebar(current_width);
-        let prev_width = last_button_width.get();
-        let changed = sizing.button_width != prev_width;
-        if changed {
-            let now = Instant::now();
-            let gap = now - *last_rebuild_ref.borrow();
-            if gap >= Duration::from_millis(120) {
-                last_button_width.set(sizing.button_width);
-                *last_rebuild_ref.borrow_mut() = now;
-                populate_pages_flow(&resize_pages, &controller, &resize_thumbnail);
+        let mut ancestor = flow.clone().upcast::<gtk4::Widget>();
+        while let Some(parent) = ancestor.parent() {
+            if let Ok(paned) = parent.clone().downcast::<gtk4::Paned>() {
+                resize_wired.set(true);
+                let pages_flow = resize_pages.clone();
+                let thumbnail = resize_thumbnail.clone();
+                let manager = resize_manager.clone();
+                let resize_pending = resize_pending.clone();
+                paned.connect_position_notify(move |_| {
+                    if resize_pending.get() {
+                        return;
+                    }
+                    resize_pending.set(true);
+                    let pages_flow = pages_flow.clone();
+                    let thumbnail = thumbnail.clone();
+                    let manager = manager.clone();
+                    let resize_pending = resize_pending.clone();
+                    gtk4::glib::timeout_add_local_once(
+                        Duration::from_millis(120),
+                        move || {
+                            resize_pending.set(false);
+                            let Some(manager) = manager.upgrade() else {
+                                return;
+                            };
+                            let Some(controller) = manager.borrow().active_controller() else {
+                                return;
+                            };
+                            if !pages_flow.is_visible() {
+                                return;
+                            }
+                            populate_pages_flow(&pages_flow, &controller, &thumbnail);
+                        },
+                    );
+                });
+                return;
             }
+            ancestor = parent;
         }
-        ControlFlow::Continue
     });
 
     let outline_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1303,9 +1523,18 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
             let outline_generation = outline_generation.clone();
             let thumbnail = active_thumbnail.clone();
             let manager = weak_tab_manager.clone();
-            let properties_path =
+            // What each auxiliary panel last showed, so a plain navigation
+            // does not re-parse the document for every panel (B8): the
+            // outline and the properties only reload when the document
+            // changes, the search list only when its results change, and
+            // the bookmarks only when the document or its bookmark count
+            // changes.
+            let observed_path =
                 Rc::new(RefCell::new(active_controller.state.borrow().path.clone()));
-            let observed_properties_path = properties_path.clone();
+            let observed_search =
+                Rc::new(RefCell::new((String::new(), 0usize, 0usize)));
+            let observed_bookmarks =
+                Rc::new(RefCell::new((None::<PathBuf>, 0usize)));
             active_controller.subscribe_state_changes(move || {
                 let Some(manager) = manager.upgrade() else {
                     return;
@@ -1320,19 +1549,43 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
                 let Some(controller) = manager.borrow().active_controller() else {
                     return;
                 };
+                // Thumbnails gate themselves: a navigation inside the
+                // window only moves the highlight.
                 populate_pages_flow(&pages, &controller, &thumbnail);
-                populate_outline_list(&outline, controller.clone(), outline_generation.clone());
-                populate_search_results_list(&search, &controller);
-                populate_app_bookmarks_list(&bookmarks, &controller);
-                let current_path = controller.state.borrow().path.clone();
-                let mut previous_path = observed_properties_path.borrow_mut();
-                if *previous_path != current_path {
-                    *previous_path = current_path;
+                let (current_path, current_page, search_signature) = {
+                    let state = controller.state.borrow();
+                    (
+                        state.path.clone(),
+                        state.page_index,
+                        (
+                            state.search_query.clone(),
+                            state.search_results.len(),
+                            state.search_global_index,
+                        ),
+                    )
+                };
+                if *observed_path.borrow() != current_path {
+                    *observed_path.borrow_mut() = current_path.clone();
+                    populate_outline_list(&outline, controller.clone(), outline_generation.clone());
                     populate_properties_list(
                         &properties,
                         &controller,
                         properties_generation.clone(),
                     );
+                } else {
+                    refresh_outline_current(&outline, current_page);
+                }
+                if *observed_search.borrow() != search_signature {
+                    *observed_search.borrow_mut() = search_signature;
+                    populate_search_results_list(&search, &controller);
+                }
+                let bookmark_count = current_path
+                    .as_ref()
+                    .map(|path| load_document_bookmarks(path).len())
+                    .unwrap_or(0);
+                if *observed_bookmarks.borrow() != (current_path.clone(), bookmark_count) {
+                    *observed_bookmarks.borrow_mut() = (current_path, bookmark_count);
+                    populate_app_bookmarks_list(&bookmarks, &controller);
                 }
             });
         });
@@ -1342,12 +1595,73 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
 
 #[cfg(test)]
 mod tests {
-    use super::page_range_for_sidebar;
+    use super::{page_range_for_sidebar, thumbnail_window_start, ThumbnailWorkerPool};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn page_range_for_sidebar_starts_with_the_requested_page() {
         assert_eq!(page_range_for_sidebar(12, 5), vec![5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(page_range_for_sidebar(5, 0), vec![0, 1, 2, 3, 4]);
         assert_eq!(page_range_for_sidebar(3, 2), vec![2]);
+    }
+
+    #[test]
+    fn thumbnail_window_stays_put_while_the_page_is_inside_it() {
+        // Navigating inside the window must not move it: no rebuild, no
+        // re-parse (B8).
+        assert_eq!(thumbnail_window_start(0, 5, 477, false, false, false), 0);
+        assert_eq!(thumbnail_window_start(0, 8, 477, false, false, false), 0);
+    }
+
+    #[test]
+    fn thumbnail_window_recenters_when_the_page_leaves_it() {
+        assert_eq!(thumbnail_window_start(0, 9, 477, false, false, false), 9);
+        assert_eq!(thumbnail_window_start(9, 3, 477, false, false, false), 3);
+    }
+
+    #[test]
+    fn thumbnail_window_recenters_on_document_or_rotation_change() {
+        assert_eq!(thumbnail_window_start(9, 2, 477, true, false, false), 2);
+        assert_eq!(thumbnail_window_start(9, 2, 477, false, true, false), 2);
+    }
+
+    #[test]
+    fn thumbnail_window_keeps_an_explicitly_moved_window() {
+        // The window-shift buttons move the window even when the current
+        // page is outside it (B32).
+        assert_eq!(thumbnail_window_start(9, 0, 477, false, false, true), 9);
+        assert_eq!(thumbnail_window_start(0, 0, 0, false, false, false), 0);
+    }
+
+    #[test]
+    fn thumbnail_worker_permits_are_returned_on_drop() {
+        let pool = Arc::new(ThumbnailWorkerPool::new());
+        let generation = AtomicU64::new(1);
+        {
+            let _permit = pool.acquire(&generation, 1).expect("first slot");
+            let _second = pool.acquire(&generation, 1).expect("second slot");
+            let _third = pool.acquire(&generation, 1).expect("third slot");
+            assert_eq!(*pool.active.lock().unwrap(), 3);
+        }
+        assert_eq!(*pool.active.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn thumbnail_worker_acquire_gives_up_on_a_new_generation() {
+        let pool = Arc::new(ThumbnailWorkerPool::new());
+        let generation = AtomicU64::new(1);
+        // Fill all slots, then change the generation: a waiter must not
+        // take a slot for the obsolete generation.
+        let _first = pool.acquire(&generation, 1).expect("slot");
+        let _second = pool.acquire(&generation, 1).expect("slot");
+        let _third = pool.acquire(&generation, 1).expect("slot");
+        generation.store(2, Ordering::Relaxed);
+        pool.cancel_all();
+        let pool_for_waiter = Arc::clone(&pool);
+        let handle = std::thread::spawn(move || {
+            pool_for_waiter.acquire(&generation, 1)
+        });
+        assert!(handle.join().expect("waiter").is_none());
     }
 }

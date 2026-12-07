@@ -1,14 +1,11 @@
 use gtk4::gdk::ModifierType;
 use gtk4::prelude::*;
-use gtk4 as gtk;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::app::ViewerController;
 use crate::keyboard::KeyAction;
 use crate::layout::{
-    compute_fit_page_scale, compute_fit_width_scale, continuous_page_top, CONTINUOUS_BOTTOM_MARGIN,
-    CONTINUOUS_SIDE_MARGIN, CONTINUOUS_TOP_MARGIN,
+    compute_fit_page_scale, compute_fit_width_scale, continuous_page_top_for_sizes,
+    CONTINUOUS_BOTTOM_MARGIN, CONTINUOUS_SIDE_MARGIN, CONTINUOUS_TOP_MARGIN,
 };
 use crate::viewer_state::{apply_render_request, sanitize_scale};
 
@@ -108,59 +105,30 @@ pub(crate) fn navigate_to(controller: &ViewerController, page_index: i32) {
     navigate_to_with_history(controller, page_index, true);
 }
 
-pub(crate) fn navigate_to_with_gen(
-    search_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    state: Rc<RefCell<crate::viewer_state::ViewerState>>,
-    area: gtk::DrawingArea,
-    scrolled: gtk::ScrolledWindow,
-    path: std::path::PathBuf,
-    page_index: i32,
-    record_history: bool,
-) {
-    search_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (path, page_index, scale, rotation) = {
-        let mut s = state.borrow_mut();
-        if s.page_count == 0 {
-            return;
+/// Scroll target (pixels) for a page in continuous mode, using the per-page
+/// sizes table when it is available so heterogeneous pages land exactly
+/// (M1). Falls back to the uniform height while the table loads.
+fn continuous_scroll_target(controller: &ViewerController, page_index: i32, scale: f64) -> Option<f64> {
+    let (rotation, page_count, fallback_height, sizes) = {
+        let state = controller.state.borrow();
+        if state.page_height_points <= 0.0 && state.page_sizes.is_empty() {
+            return None;
         }
-        let current_scale = s.scale;
-        let current_rotation = s.rotation;
-        let target = page_index.clamp(0, s.page_count - 1);
-        if target != s.page_index && record_history {
-            let current_page = s.page_index;
-            if s.page_history.len() == 128 {
-                s.page_history.remove(0);
-            }
-            s.page_history.push(current_page);
-            s.forward_history.clear();
-        }
-        let render_context = crate::viewer_state::apply_render_request(
-            &mut s,
-            Some(path),
-            target,
-            current_scale,
-            current_rotation,
-        );
-        if s.split_sync && s.split_mode != crate::viewer_state::SplitViewMode::Off {
-            s.sync_split_view_to_primary();
-        }
-        match render_context {
-            Some((path, page_index, scale, rotation)) => (path, page_index, scale, rotation),
-            None => return,
-        }
+        (
+            state.rotation,
+            state.page_count,
+            state.page_height_points,
+            state.page_sizes.clone(),
+        )
     };
-    area.queue_draw();
-    let layout_mode = { state.borrow().layout_mode };
-    let page_height_points = { state.borrow().page_height_points };
-    if layout_mode == crate::viewer_state::LayoutMode::Continuous && page_height_points > 0.0 {
-        let adjustment = scrolled.vadjustment();
-        let target = crate::layout::continuous_page_top(page_index, page_height_points, scale);
-        let lower = adjustment.lower();
-        let upper = adjustment.upper();
-        let page_size = adjustment.page_size();
-        let max_value = (upper - page_size).max(lower);
-        adjustment.set_value(target.clamp(lower, max_value));
-    }
+    Some(continuous_page_top_for_sizes(
+        page_index,
+        &sizes,
+        fallback_height,
+        page_count,
+        scale,
+        rotation,
+    ))
 }
 
 fn navigate_to_with_history(controller: &ViewerController, page_index: i32, record_history: bool) {
@@ -191,22 +159,17 @@ fn navigate_to_with_history(controller: &ViewerController, page_index: i32, reco
             None => return,
         }
     };
-    let (layout_mode, page_height_points) = {
-        let state = controller.state.borrow();
-        (
-            state.layout_mode,
-            state.page_height_points,
-        )
-    };
+    let layout_mode = controller.state.borrow().layout_mode;
     controller.request_render(path, page_index, scale, rotation);
-    if layout_mode == crate::viewer_state::LayoutMode::Continuous && page_height_points > 0.0 {
-        let adjustment = controller.scrolled.vadjustment();
-        let target = continuous_page_top(page_index, page_height_points, scale);
-        let lower = adjustment.lower();
-        let upper = adjustment.upper();
-        let page_size = adjustment.page_size();
-        let max_value = (upper - page_size).max(lower);
-        adjustment.set_value(target.clamp(lower, max_value));
+    if layout_mode == crate::viewer_state::LayoutMode::Continuous {
+        if let Some(target) = continuous_scroll_target(controller, page_index, scale) {
+            let adjustment = controller.scrolled.vadjustment();
+            let lower = adjustment.lower();
+            let upper = adjustment.upper();
+            let page_size = adjustment.page_size();
+            let max_value = (upper - page_size).max(lower);
+            adjustment.set_value(target.clamp(lower, max_value));
+        }
     }
 }
 
@@ -314,7 +277,7 @@ pub(crate) fn rotate_page(controller: &ViewerController, delta: i32) {
 
 pub(crate) fn fit_width(controller: &ViewerController) {
     let base_width = controller.scrolled.width().max(1);
-    let (path, page_index, scale, rotation, layout_mode, page_height_points) = {
+    let (path, page_index, scale, rotation, layout_mode) = {
         let mut state = controller.state.borrow_mut();
         if state.page_width_points <= 0.0 {
             return;
@@ -332,37 +295,32 @@ pub(crate) fn fit_width(controller: &ViewerController) {
         };
         let next_scale = compute_fit_width_scale(state.page_width_points, viewport_width);
         let layout_mode = state.layout_mode;
-        let page_height_points = state.page_height_points;
         let render_context =
             apply_render_request(&mut state, path, current_page, next_scale, current_rotation);
         match render_context {
             Some((path, page_index, scale, rotation)) => (
-                path,
-                page_index,
-                scale,
-                rotation,
-                layout_mode,
-                page_height_points,
+                path, page_index, scale, rotation, layout_mode,
             ),
             None => return,
         }
     };
     controller.request_render(path, page_index, scale, rotation);
-    if layout_mode == crate::viewer_state::LayoutMode::Continuous && page_height_points > 0.0 {
-        let adjustment = controller.scrolled.vadjustment();
-        let target = continuous_page_top(page_index, page_height_points, scale);
-        let lower = adjustment.lower();
-        let upper = adjustment.upper();
-        let page_size = adjustment.page_size();
-        let max_value = (upper - page_size).max(lower);
-        adjustment.set_value(target.clamp(lower, max_value));
+    if layout_mode == crate::viewer_state::LayoutMode::Continuous {
+        if let Some(target) = continuous_scroll_target(controller, page_index, scale) {
+            let adjustment = controller.scrolled.vadjustment();
+            let lower = adjustment.lower();
+            let upper = adjustment.upper();
+            let page_size = adjustment.page_size();
+            let max_value = (upper - page_size).max(lower);
+            adjustment.set_value(target.clamp(lower, max_value));
+        }
     }
 }
 
 pub(crate) fn fit_page(controller: &ViewerController) {
     let base_width = controller.scrolled.width().max(1);
     let base_height = controller.scrolled.height().max(1);
-    let (path, page_index, scale, rotation, layout_mode, page_height_points) = {
+    let (path, page_index, scale, rotation, layout_mode) = {
         let mut state = controller.state.borrow_mut();
         if state.page_width_points <= 0.0 || state.page_height_points <= 0.0 {
             return;
@@ -395,29 +353,24 @@ pub(crate) fn fit_page(controller: &ViewerController) {
             viewport_height,
         );
         let layout_mode = state.layout_mode;
-        let page_height_points = state.page_height_points;
         let render_context =
             apply_render_request(&mut state, path, current_page, next_scale, current_rotation);
         match render_context {
             Some((path, page_index, scale, rotation)) => (
-                path,
-                page_index,
-                scale,
-                rotation,
-                layout_mode,
-                page_height_points,
+                path, page_index, scale, rotation, layout_mode,
             ),
             None => return,
         }
     };
     controller.request_render(path, page_index, scale, rotation);
-    if layout_mode == crate::viewer_state::LayoutMode::Continuous && page_height_points > 0.0 {
-        let adjustment = controller.scrolled.vadjustment();
-        let target = continuous_page_top(page_index, page_height_points, scale);
-        let lower = adjustment.lower();
-        let upper = adjustment.upper();
-        let page_size = adjustment.page_size();
-        let max_value = (upper - page_size).max(lower);
-        adjustment.set_value(target.clamp(lower, max_value));
+    if layout_mode == crate::viewer_state::LayoutMode::Continuous {
+        if let Some(target) = continuous_scroll_target(controller, page_index, scale) {
+            let adjustment = controller.scrolled.vadjustment();
+            let lower = adjustment.lower();
+            let upper = adjustment.upper();
+            let page_size = adjustment.page_size();
+            let max_value = (upper - page_size).max(lower);
+            adjustment.set_value(target.clamp(lower, max_value));
+        }
     }
 }

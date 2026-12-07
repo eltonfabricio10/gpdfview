@@ -8,7 +8,7 @@ use gtk4::prelude::*;
 
 use crate::app::{CachedPageMetadata, ViewerController};
 use crate::engine::{RenderResult, RenderedPage};
-use crate::layout::continuous_content_height;
+use crate::layout::{continuous_content_height, continuous_content_height_for_sizes};
 use crate::session::remember_document_view;
 use crate::viewer_state::apply_render_request;
 use crate::viewer_state::LayoutMode;
@@ -22,39 +22,119 @@ pub(crate) fn update_canvas_size(controller: &ViewerController) {
         return;
     };
 
-    if layout_mode == LayoutMode::Continuous
+    // How many pages the draw function actually lays out side by side (or
+    // stacked). A lone last page in two-page mode (odd page count) is a
+    // single page: giving it a double-wide canvas would center it in the
+    // wide canvas and leave empty space on the left of the viewport.
+    let displayed_pages = {
+        let state = controller.state.borrow();
+        if split_mode != crate::viewer_state::SplitViewMode::Off {
+            state.split_pages().len()
+        } else if layout_mode == LayoutMode::TwoPage {
+            state.two_page_layout_pages().len()
+        } else {
+            1
+        }
+    };
+
+    let (content_width, content_height) = if layout_mode == LayoutMode::Continuous
         && split_mode == crate::viewer_state::SplitViewMode::Off
     {
-        controller
-            .area
-            .set_content_width(surface.width().saturating_add(96));
-        controller
-            .area
-            .set_content_height(continuous_content_height(surface.height(), page_count));
+        let (scale, rotation, sizes, fallback_height) = {
+            let state = controller.state.borrow();
+            (
+                state.scale,
+                state.rotation,
+                state.page_sizes.clone(),
+                state.page_height_points,
+            )
+        };
+        let height = if sizes.is_empty() {
+            continuous_content_height(surface.height(), page_count)
+        } else {
+            // Per-page heights: a short page must not push the next one
+            // down, and the last page must stay reachable (M1).
+            continuous_content_height_for_sizes(&sizes, fallback_height, page_count, scale, rotation)
+        };
+        (
+            surface.width().saturating_add(96),
+            height,
+        )
     } else if split_mode == crate::viewer_state::SplitViewMode::Horizontal
         || (split_mode == crate::viewer_state::SplitViewMode::Off
             && layout_mode == LayoutMode::TwoPage)
     {
-        controller
-            .area
-            .set_content_width(surface.width().saturating_mul(2).saturating_add(64));
-        controller
-            .area
-            .set_content_height(surface.height().saturating_add(32));
+        if displayed_pages > 1 {
+            (
+                surface.width().saturating_mul(2).saturating_add(64),
+                surface.height().saturating_add(32),
+            )
+        } else {
+            (
+                surface.width().saturating_add(32),
+                surface.height().saturating_add(32),
+            )
+        }
     } else if split_mode == crate::viewer_state::SplitViewMode::Vertical {
-        controller
-            .area
-            .set_content_width(surface.width().saturating_add(32));
-        controller
-            .area
-            .set_content_height(surface.height().saturating_mul(2).saturating_add(64));
+        if displayed_pages > 1 {
+            (
+                surface.width().saturating_add(32),
+                surface.height().saturating_mul(2).saturating_add(64),
+            )
+        } else {
+            (
+                surface.width().saturating_add(32),
+                surface.height().saturating_add(32),
+            )
+        }
     } else {
-        controller
-            .area
-            .set_content_width(surface.width().saturating_add(32));
-        controller
-            .area
-            .set_content_height(surface.height().saturating_add(32));
+        (
+            surface.width().saturating_add(32),
+            surface.height().saturating_add(32),
+        )
+    };
+    controller.area.set_content_width(content_width);
+    controller.area.set_content_height(content_height);
+    // The new height only reaches the scrollbar's adjustment on the next
+    // frame, but callers position the scroll right now (layout switch,
+    // fit, navigation). Sync the adjustment's upper here so a set_value
+    // for the current page is not clamped to the old canvas height — a
+    // clamped value made the scroll handler read it as "the user scrolled
+    // to page 1" and reset the current page.
+    let adjustment = controller.scrolled.vadjustment();
+    adjustment.set_upper(f64::from(content_height));
+}
+
+/// The cache-key scale for a page: the scale the engine will actually use
+/// after its memory-budget reduction (B57). The page size comes from the
+/// background sizes table, or from the current page's known dimensions when
+/// the table is not ready yet. Without the page size the requested scale is
+/// used and the first render corrects the key on insert.
+pub(crate) fn effective_scale_for_page(
+    controller: &ViewerController,
+    page_index: i32,
+    scale: f64,
+    rotation: i32,
+) -> f64 {
+    let state = controller.state.borrow();
+    let dims = state
+        .page_sizes
+        .get(page_index.max(0) as usize)
+        .copied()
+        .map(|(width, height)| crate::layout::rotated_size(width, height, rotation))
+        .or_else(|| {
+            if page_index == state.page_index
+                && state.page_width_points > 0.0
+                && state.page_height_points > 0.0
+            {
+                Some((state.page_width_points, state.page_height_points))
+            } else {
+                None
+            }
+        });
+    match dims {
+        Some((width, height)) => crate::engine::effective_render_scale(scale, width, height),
+        None => scale,
     }
 }
 
@@ -65,6 +145,7 @@ pub(crate) fn request_companion_render(
     scale: f64,
     rotation: i32,
 ) {
+    let scale = effective_scale_for_page(controller, page_index, scale, rotation);
     let key = crate::viewer_state::RenderKey::new(path.clone(), page_index, scale, rotation);
     if controller.cache.borrow_mut().get(&key).is_some() {
         return;
@@ -108,6 +189,24 @@ pub(crate) fn request_render(
         .next_button
         .set_sensitive(page_count > 0 && page_index + 1 < page_count);
 
+    // B16: the file on disk may have changed since the last render. When
+    // its (mtime, size) fingerprint differs, every cached surface is
+    // stale and must go before the lookup.
+    if let Some(fingerprint) = crate::cache::file_fingerprint(&path) {
+        let mut state = controller.state.borrow_mut();
+        if state.cache_fingerprint != Some(fingerprint) {
+            if state.cache_fingerprint.is_some() {
+                controller.cache.borrow_mut().clear();
+                controller.page_metadata.borrow_mut().clear();
+            }
+            state.cache_fingerprint = Some(fingerprint);
+        }
+    }
+
+    // B57: look the page up under the scale the engine will actually use.
+    // A render stored under a budget-reduced scale would otherwise never
+    // be found again and would be re-rendered on every visit.
+    let scale = effective_scale_for_page(controller, page_index, scale, rotation);
     let key = crate::viewer_state::RenderKey::new(path.clone(), page_index, scale, rotation);
     let generation = controller.renderer.invalidate();
     {
@@ -139,6 +238,10 @@ pub(crate) fn request_render(
         controller.set_page_spin_value(f64::from(page_index + 1));
         controller.area.queue_draw();
         controller.status.set_text("Página carregada do cache.");
+        // B20: a cached navigation still persists the view, so reopening
+        // the document resumes on this page.
+        let layout_mode = controller.state.borrow().layout_mode;
+        remember_document_view(&path, page_index, scale, rotation, layout_mode.as_str());
         let page_count = controller.state.borrow().page_count;
         controller.schedule_prefetch(path, page_index, page_count, scale, generation, rotation);
         return;
@@ -320,16 +423,193 @@ pub(crate) fn schedule_prefetch(
     generation: u64,
     rotation: i32,
 ) {
-    let mut pages = Vec::with_capacity(2);
+    // Prefetch ±2 pages (M1): the two neighbours render first, then the
+    // ones after them. Four pages fit the engine's pending-prefetch cap.
+    let mut pages = Vec::with_capacity(4);
     if page_index > 0 {
         pages.push(page_index - 1);
     }
     if page_index + 1 < page_count {
         pages.push(page_index + 1);
     }
+    if page_index > 1 {
+        pages.push(page_index - 2);
+    }
+    if page_index + 2 < page_count {
+        pages.push(page_index + 2);
+    }
     controller
         .renderer
         .prefetch(path, &pages, scale, generation, rotation);
+}
+
+/// Returns keyboard focus to the canvas after a view change (mode switch,
+/// split view). The keyboard shortcuts live on the DrawingArea, so after a
+/// menu or toolbar action they would stay dead until the user clicked the
+/// page. Focusing the huge canvas makes the ScrolledWindow scroll it to
+/// "reveal" the focused widget, so the scroll position is saved and
+/// restored around the focus grab (same trick as the click handler).
+fn return_focus_to_canvas(controller: &ViewerController) {
+    let adjustment = controller.scrolled.vadjustment();
+    let value = adjustment.value();
+    controller.area.grab_focus();
+    adjustment.set_value(value);
+}
+
+/// Scrolls the view so the current page is at the top of the viewport in
+/// continuous mode, or back to the top for the other modes.
+fn position_scroll_for_layout(controller: &ViewerController, mode: LayoutMode, page_index: i32) {
+    let adjustment = controller.scrolled.vadjustment();
+    let value = if mode == LayoutMode::Continuous {
+        let (scale, rotation, page_count, fallback_height, sizes) = {
+            let state = controller.state.borrow();
+            (
+                state.scale,
+                state.rotation,
+                state.page_count,
+                state.page_height_points,
+                state.page_sizes.clone(),
+            )
+        };
+        crate::layout::continuous_page_top_for_sizes(
+            page_index,
+            &sizes,
+            fallback_height,
+            page_count,
+            scale,
+            rotation,
+        )
+    } else {
+        0.0
+    };
+    adjustment.set_value(value);
+}
+
+/// Single entry point for every layout-mode change (menu, toggle button,
+/// cycle): sets the mode, turns split view off, syncs the toggle label,
+/// resizes the canvas, positions the scroll and renders the pages that
+/// become visible (B7, B49).
+pub(crate) fn apply_layout_mode(controller: &ViewerController, mode: LayoutMode) {
+    let (path, page_index, scale, rotation) = {
+        let mut state = controller.state.borrow_mut();
+        state.layout_mode = mode;
+        state.split_mode = crate::viewer_state::SplitViewMode::Off;
+        (
+            state.path.clone(),
+            state.page_index,
+            state.scale,
+            state.rotation,
+        )
+    };
+    controller.sync_layout_toggle_label();
+    update_canvas_size(controller);
+    let Some(path) = path else {
+        controller.area.queue_draw();
+        return;
+    };
+    position_scroll_for_layout(controller, mode, page_index);
+    controller.request_render(path.clone(), page_index, scale, rotation);
+    let companions = {
+        let state = controller.state.borrow();
+        state.companion_pages()
+    };
+    for companion in companions {
+        if companion != page_index {
+            request_companion_render(controller, path.clone(), companion, scale, rotation);
+        }
+    }
+    controller.area.queue_draw();
+    return_focus_to_canvas(controller);
+}
+
+/// Turns split view on or off. Activating the mode that is already active
+/// closes the split (real toggle, B9); activating a split renders the
+/// secondary page so the panel is never blank.
+pub(crate) fn apply_split_view(
+    controller: &ViewerController,
+    mode: crate::viewer_state::SplitViewMode,
+) {
+    let (path, page_index, scale, rotation, activated) = {
+        let mut state = controller.state.borrow_mut();
+        let activated = !(state.split_mode == mode && mode != crate::viewer_state::SplitViewMode::Off);
+        if activated {
+            state.split_mode = mode;
+            if state.split_sync {
+                state.sync_split_view_to_primary();
+            } else if state.split_secondary_page_index == state.page_index {
+                // Never show the same page in both panels on activation.
+                let page_count = state.page_count.max(1);
+                state.split_secondary_page_index =
+                    (state.page_index + 1).clamp(0, page_count - 1);
+            }
+        } else {
+            state.split_mode = crate::viewer_state::SplitViewMode::Off;
+        }
+        (
+            state.path.clone(),
+            state.page_index,
+            state.scale,
+            state.rotation,
+            activated,
+        )
+    };
+    update_canvas_size(controller);
+    let Some(path) = path else {
+        controller.area.queue_draw();
+        return;
+    };
+    controller.request_render(path.clone(), page_index, scale, rotation);
+    if activated && mode != crate::viewer_state::SplitViewMode::Off {
+        let secondary = controller.state.borrow().split_secondary_page_index;
+        if secondary != page_index {
+            request_companion_render(controller, path, secondary, scale, rotation);
+        }
+    }
+    controller.area.queue_draw();
+    return_focus_to_canvas(controller);
+}
+
+pub(crate) fn close_split_view(controller: &ViewerController) {
+    {
+        let mut state = controller.state.borrow_mut();
+        state.split_mode = crate::viewer_state::SplitViewMode::Off;
+    }
+    update_canvas_size(controller);
+    let (path, page_index, scale, rotation) = {
+        let state = controller.state.borrow();
+        (
+            state.path.clone(),
+            state.page_index,
+            state.scale,
+            state.rotation,
+        )
+    };
+    if let Some(path) = path {
+        controller.request_render(path, page_index, scale, rotation);
+    }
+    controller.area.queue_draw();
+}
+
+pub(crate) fn set_split_sync(controller: &ViewerController, sync: bool) {
+    let (path, scale, rotation, secondary) = {
+        let mut state = controller.state.borrow_mut();
+        state.split_sync = sync;
+        if sync {
+            state.sync_split_view_to_primary();
+        }
+        (
+            state.path.clone(),
+            state.scale,
+            state.rotation,
+            state.split_secondary_page_index,
+        )
+    };
+    if sync && controller.state.borrow().split_mode != crate::viewer_state::SplitViewMode::Off {
+        if let Some(path) = path {
+            request_companion_render(controller, path, secondary, scale, rotation);
+        }
+    }
+    controller.area.queue_draw();
 }
 
 pub(crate) fn poll(controller: &ViewerController) {
@@ -342,7 +622,7 @@ pub(crate) fn poll(controller: &ViewerController) {
     loop {
         match controller.printer.try_recv() {
             Ok(result) => {
-                controller.print_button.set_sensitive(true);
+                controller.finish_print_job();
                 match result {
                     Ok(outcome) => controller.status.set_text(&outcome.message),
                     Err(error) => controller
@@ -352,7 +632,7 @@ pub(crate) fn poll(controller: &ViewerController) {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => break,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                controller.print_button.set_sensitive(true);
+                controller.finish_print_job();
                 controller
                     .status
                     .set_text("O serviço de impressão foi interrompido. Reinicie o aplicativo para tentar novamente.");
@@ -397,6 +677,30 @@ pub(crate) fn poll(controller: &ViewerController) {
             continue;
         }
         complete_document_search(controller, response);
+    }
+    // Background page sizes: ignore results of a document that was already
+    // closed or replaced, and results whose page count does not match the
+    // open document. A match re-lays out continuous mode with per-page
+    // heights (M1).
+    let page_sizes = controller
+        .page_sizes_receiver
+        .borrow()
+        .try_iter()
+        .collect::<Vec<_>>();
+    for response in page_sizes {
+        let (current_path, page_count) = {
+            let state = controller.state.borrow();
+            (state.path.clone(), state.page_count)
+        };
+        if current_path.as_ref() != Some(&response.path) {
+            continue;
+        }
+        if page_count != 0 && page_count as usize != response.sizes.len() {
+            continue;
+        }
+        controller.state.borrow_mut().page_sizes = response.sizes;
+        update_canvas_size(controller);
+        controller.area.queue_draw();
     }
 }
 

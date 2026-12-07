@@ -1,5 +1,21 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::path::Path;
+use std::time::SystemTime;
+
+/// Identity of a file on disk used to invalidate the render cache: the
+/// modification time (seconds since the epoch) and the file size. Both must
+/// match for a cached render to be trusted.
+pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((mtime, metadata.len()))
+}
 
 pub struct LruCache<K, V> {
     entries: HashMap<K, Entry<V>>,
@@ -95,6 +111,18 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         self.bytes_used
     }
 
+    /// Removes every entry and resets the accounting. Used when a document
+    /// is closed and when the file on disk changed under us.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes_used = 0;
+        self.clock = 0;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.rejected = 0;
+    }
+
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits,
@@ -172,5 +200,41 @@ mod tests {
 
         assert_eq!(cache.bytes_used(), 6);
         assert_eq!(cache.get(&"page"), Some(&2));
+    }
+
+    #[test]
+    fn clear_empties_the_cache_and_resets_the_accounting() {
+        let mut cache = LruCache::new(8);
+        cache.insert("page", 1, 4);
+        assert_eq!(cache.get(&"page"), Some(&1));
+        cache.clear();
+
+        assert_eq!(cache.bytes_used(), 0);
+        assert_eq!(cache.get(&"page"), None);
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.entries, 0);
+    }
+
+    #[test]
+    fn file_fingerprint_changes_when_the_file_changes() {
+        let dir = std::env::temp_dir().join("gpdfview-fingerprint-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("doc.pdf");
+        std::fs::write(&path, b"first").unwrap();
+        let first = super::file_fingerprint(&path).expect("fingerprint");
+        std::fs::write(&path, b"second version, longer").unwrap();
+        let second = super::file_fingerprint(&path).expect("fingerprint");
+        assert_ne!(first, second);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn file_fingerprint_is_none_for_a_missing_file() {
+        assert_eq!(
+            super::file_fingerprint(std::path::Path::new("/definitely/not/here.pdf")),
+            None
+        );
     }
 }

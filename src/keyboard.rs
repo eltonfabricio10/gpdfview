@@ -28,6 +28,13 @@ fn normalize_shortcut_fragment(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Some keysyms are only produced with Shift held — "plus" is Shift+"=" on
+/// most layouts. That Shift is part of the key itself, not a shortcut
+/// modifier, so it must not disqualify the shortcut.
+fn shift_is_inherent_to_key(key: &str) -> bool {
+    matches!(key, "plus")
+}
+
 fn shortcut_matches(value: &str, key: &str, modifiers: u32) -> bool {
     let fragments = value
         .split('+')
@@ -71,7 +78,11 @@ fn shortcut_matches(value: &str, key: &str, modifiers: u32) -> bool {
         expected_modifiers |= modifier;
     }
 
-    expected_modifiers == modifiers & modifier_mask
+    let mut actual_modifiers = modifiers & modifier_mask;
+    if shift_is_inherent_to_key(&key_name) {
+        actual_modifiers &= !gtk::gdk::ModifierType::SHIFT_MASK.bits();
+    }
+    expected_modifiers == actual_modifiers
 }
 
 pub(crate) fn resolve_key_action(key: &str, modifiers: u32) -> Option<KeyAction> {
@@ -86,6 +97,12 @@ pub(crate) fn resolve_key_action(key: &str, modifiers: u32) -> Option<KeyAction>
         | gtk::gdk::ModifierType::HYPER_MASK.bits();
     let has_only_ctrl = modifiers & modifier_mask == ctrl;
     let has_no_modifiers = modifiers & modifier_mask == 0;
+    // A bare Shift is not a modifier for keys that need it to exist (see
+    // `shift_is_inherent_to_key`): "plus" arrives with Shift held.
+    let has_only_inherent_shift = modifiers & modifier_mask
+        == gtk::gdk::ModifierType::SHIFT_MASK.bits()
+        && shift_is_inherent_to_key(&lowered);
+    let has_plain_modifiers = has_no_modifiers || has_only_inherent_shift;
 
     if has_only_ctrl && lowered == "o" {
         return Some(KeyAction::OpenFile);
@@ -100,7 +117,7 @@ pub(crate) fn resolve_key_action(key: &str, modifiers: u32) -> Option<KeyAction>
         return Some(KeyAction::TogglePresentation);
     }
 
-    if has_no_modifiers {
+    if has_plain_modifiers {
         match lowered.as_str() {
             "pagedown" | "space" | "right" | "j" => Some(KeyAction::NextPage),
             "pageup" | "left" | "k" => Some(KeyAction::PreviousPage),
@@ -183,4 +200,36 @@ pub(crate) fn resolve_key_action_with_settings(
         }
     }
     Some(default_action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_key_action, shortcut_matches, KeyAction};
+    use gtk4 as gtk;
+
+    const SHIFT: u32 = gtk::gdk::ModifierType::SHIFT_MASK.bits();
+
+    #[test]
+    fn plus_zooms_in_even_with_the_shift_it_needs() {
+        // On most layouts "+" is Shift+"=": the Shift is part of the key.
+        assert_eq!(resolve_key_action("plus", SHIFT), Some(KeyAction::ZoomIn));
+        assert_eq!(resolve_key_action("plus", 0), Some(KeyAction::ZoomIn));
+        assert_eq!(resolve_key_action("equal", 0), Some(KeyAction::ZoomIn));
+        assert_eq!(resolve_key_action("KP_Add", 0), Some(KeyAction::ZoomIn));
+    }
+
+    #[test]
+    fn plus_shortcut_matches_with_or_without_shift() {
+        assert!(shortcut_matches("Plus", "plus", SHIFT));
+        assert!(shortcut_matches("Plus", "plus", 0));
+        assert!(!shortcut_matches("Plus", "minus", 0));
+    }
+
+    #[test]
+    fn plain_keys_still_require_no_modifiers() {
+        assert_eq!(resolve_key_action("pagedown", 0), Some(KeyAction::NextPage));
+        assert_eq!(resolve_key_action("pagedown", SHIFT), None);
+        assert_eq!(resolve_key_action("f", 0), Some(KeyAction::FitWidth));
+        assert_eq!(resolve_key_action("f", SHIFT), None);
+    }
 }
