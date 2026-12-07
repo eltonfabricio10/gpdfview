@@ -37,7 +37,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicU64;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use std::fs;
@@ -53,8 +53,19 @@ use crate::viewer_state::{apply_render_request, normalize_rotation};
 
 pub(crate) const CACHE_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 
-type StateChangeHook = Box<dyn Fn() + 'static>;
-type ShortcutSettingsHook = Box<dyn Fn(&HashMap<String, String>) + 'static>;
+type StateChangeHook = Rc<dyn Fn() + 'static>;
+type ShortcutSettingsHook = Rc<dyn Fn(&HashMap<String, String>) + 'static>;
+
+/// Monotonic controller ids, stable for the controller's lifetime (B30).
+/// The sidebar and the menus used to key "seen" controllers by the
+/// address of their state, which a new controller could reuse after the
+/// old one was dropped — and then its hooks were never subscribed.
+/// Ids never repeat.
+static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_controller_id() -> u64 {
+    NEXT_CONTROLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) struct SearchResponse {
     pub(crate) generation: u64,
@@ -169,6 +180,59 @@ pub(crate) struct ViewerController {
     pub(crate) search_generation: Arc<AtomicU64>,
     pub(crate) page_sizes_sender: mpsc::Sender<PageSizesResponse>,
     pub(crate) page_sizes_receiver: Rc<RefCell<mpsc::Receiver<PageSizesResponse>>>,
+    /// Monotonic id, stable for the controller's lifetime (B30).
+    pub(crate) id: u64,
+    /// Weak self-reference, set right after construction: methods that
+    /// only have `&self` need the `Rc` to (re)start the poll timer (B15).
+    pub(crate) weak_self: RefCell<Weak<ViewerController>>,
+    /// Presentation mode is explicit state (M3), not inferred from
+    /// widget visibility: entering remembers whether the window was
+    /// already fullscreen, so leaving restores exactly that.
+    pub(crate) presentation_active: Rc<Cell<bool>>,
+    pub(crate) presentation_was_fullscreen: Rc<Cell<bool>>,
+    /// Fullscreen state tracked by the app itself (B26): on a
+    /// machine without a window manager `window.is_fullscreen()`
+    /// never confirms the state, so F11/Esc could not leave
+    /// fullscreen. This flag is shared by all tabs — fullscreen
+    /// belongs to the window, not to a tab.
+    pub(crate) fullscreen_active: Rc<Cell<bool>>,
+    /// The window's sidebars (M3): presentation hides them and
+    /// restores their previous visibility on exit. Shared widgets,
+    /// like the header and the toolbar host.
+    /// Late-init handles: the sidebars are built after the first
+    /// controller (build_sidebar needs it), so build_ui fills these
+    /// in once they exist.
+    pub(crate) sidebar: Rc<RefCell<Option<gtk4::Box>>>,
+    pub(crate) auxiliary_sidebar: Rc<RefCell<Option<gtk4::Box>>>, 
+    /// Whether each sidebar was visible before presentation (M3).
+    pub(crate) presentation_sidebar_was_visible: Rc<Cell<bool>>,
+    pub(crate) presentation_aux_was_visible: Rc<Cell<bool>>,
+    /// True while the 16 ms poll timer is running (B15). The timer
+    /// stops itself when there is no pending work and is re-armed by
+    /// `ensure_poll_running` whenever new background work starts.
+    pub(crate) poll_active: Rc<Cell<bool>>,
+    /// Generation of the document search currently running, or 0 when
+    /// none is (B15): a stale response must not clear the flag of a
+    /// newer search.
+    pub(crate) search_in_flight: Rc<Cell<u64>>,
+    /// Path whose per-page sizes are being loaded, or None (B15).
+    pub(crate) page_sizes_in_flight: Rc<RefCell<Option<PathBuf>>>,
+    /// Last time the render worker was restarted (B3): restarts are
+    /// throttled so a page that kills the worker on every render does
+    /// not spin a restart loop.
+    pub(crate) worker_restarted_at: Rc<RefCell<Option<Instant>>>,
+    /// The document view waiting to be persisted, with the time it was
+    /// last updated (B24). Writing the session file on every navigation
+    /// fsyncs the disk on the hot path; the view is flushed by the poll
+    /// loop 500 ms after the last change, or immediately on close.
+    pub(crate) pending_view: Rc<RefCell<Option<(Instant, PathBuf, i32, f64, i32, String)>>>,
+    /// Generation counter for the search debounce (B23): each toggle
+    /// schedules a search 250 ms out, and only the latest one runs.
+    pub(crate) search_debounce_generation: Arc<AtomicU64>,
+    /// Generation counter for the page-spin debounce (B46): typing a
+    /// page number schedules the navigation 300 ms out, and only the
+    /// latest value navigates.
+    pub(crate) spin_debounce_generation: Arc<AtomicU64>,
 }
 
 impl ViewerController {
@@ -179,8 +243,94 @@ impl ViewerController {
         self.printer.shutdown();
     }
 
+    /// True while any background work still needs the poll loop (B15).
+    pub(crate) fn has_pending_work(&self) -> bool {
+        self.state.borrow().request_started.is_some()
+            || self.search_in_flight.get() != 0
+            || self.page_sizes_in_flight.borrow().is_some()
+            || self.printer.has_active_job()
+            || self.pending_view.borrow().is_some()
+    }
+
+    /// (Re)starts the 16 ms poll timer, if it is not already running
+    /// (B15). The timer stops itself on the first tick that finds no
+    /// pending work, so an idle tab costs no polling; every site that
+    /// starts background work (render, search, print, page sizes)
+    /// calls this to wake it back up.
+    pub(crate) fn ensure_poll_running(&self) {
+        if self.poll_active.get() {
+            return;
+        }
+        self.poll_active.set(true);
+        let weak = self.weak_self.borrow().clone();
+        gtk::glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(controller) = weak.upgrade() else {
+                return gtk::glib::ControlFlow::Break;
+            };
+            controller.poll();
+            if controller.has_pending_work() {
+                gtk::glib::ControlFlow::Continue
+            } else {
+                controller.poll_active.set(false);
+                gtk::glib::ControlFlow::Break
+            }
+        });
+    }
+
+    /// Queues the current view for persistence (B24): the write itself
+    /// happens in the poll loop, 500 ms after the last change, or on
+    /// close via `flush_pending_document_view`.
+    pub(crate) fn schedule_remember_document_view(
+        &self,
+        path: PathBuf,
+        page_index: i32,
+        scale: f64,
+        rotation: i32,
+        layout_mode: &str,
+    ) {
+        *self.pending_view.borrow_mut() = Some((
+            Instant::now(),
+            path,
+            page_index,
+            scale,
+            rotation,
+            layout_mode.to_string(),
+        ));
+    }
+
+    /// Writes the queued view to the session file now, if any (B24).
+    pub(crate) fn flush_pending_document_view(&self) {
+        if let Some((_, path, page_index, scale, rotation, layout_mode)) =
+            self.pending_view.borrow_mut().take()
+        {
+            crate::session::remember_document_view(
+                &path, page_index, scale, rotation, &layout_mode,
+            );
+        }
+    }
+
     pub(crate) fn clear_document_after_close(&self) {
         self.shutdown();
+        self.clear_document_state();
+        self.status.set_text("Documento fechado");
+    }
+
+    /// Clears every piece of document state (B12): both close paths —
+    /// closing the tab and "Fechar documento" from the menu — run this
+    /// same code, so they can no longer drift apart (the menu path
+    /// used to leave history, generation, search buttons, the page
+    /// spin, the title and the page total behind). Workers are NOT
+    /// stopped here: the menu path keeps the controller (and its
+    /// workers) alive for the next document, while the tab path stops
+    /// them in `clear_document_after_close`.
+    pub(crate) fn clear_document_state(&self) {
+        // B24: persist the last view now — the debounced flush would
+        // never run once the controller stops polling.
+        self.flush_pending_document_view();
+        // Cancel any search/render in flight for this document.
+        self.search_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.renderer.invalidate();
         let mut state = self.state.borrow_mut();
         state.path = None;
         state.page_index = 0;
@@ -194,15 +344,21 @@ impl ViewerController {
         state.search_query.clear();
         state.search_results.clear();
         state.search_highlights.clear();
-        self.search_previous_button.set_sensitive(false);
-        self.search_next_button.set_sensitive(false);
+        state.search_global_index = 0;
+        state.search_index = 0;
         state.pending_search_rect = None;
+        state.scale = DEFAULT_ZOOM;
+        state.rotation = 0;
+        state.layout_mode = crate::viewer_state::LayoutMode::default();
+        state.split_mode = crate::viewer_state::SplitViewMode::Off;
         drop(state);
         // The render cache belongs to the closed document: drop every
         // surface so a reopened file cannot show stale pages (B16).
         self.cache.borrow_mut().clear();
         self.page_metadata.borrow_mut().clear();
         *self.surface.borrow_mut() = None;
+        self.search_previous_button.set_sensitive(false);
+        self.search_next_button.set_sensitive(false);
         self.page_spin.set_sensitive(false);
         self.page_indicator.set_visible_child_name("empty");
         self.previous_button.set_sensitive(false);
@@ -210,7 +366,9 @@ impl ViewerController {
         self.zoom_button.set_sensitive(false);
         self.print_button.set_sensitive(false);
         self.page_total.set_text("/ 0");
-        self.status.set_text("Documento fechado");
+        self.title.set_text("gpdfview");
+        self.sync_layout_toggle_label();
+        crate::rendering::update_canvas_size(self);
         self.area.queue_draw();
     }
 
@@ -282,7 +440,7 @@ impl ViewerController {
     where
         F: Fn() + 'static,
     {
-        self.state_change_hooks.borrow_mut().push(Box::new(hook));
+        self.state_change_hooks.borrow_mut().push(Rc::new(hook));
     }
 
     pub(crate) fn subscribe_shortcut_settings_changes<F>(&self, hook: F)
@@ -291,28 +449,51 @@ impl ViewerController {
     {
         self.shortcut_settings_hooks
             .borrow_mut()
-            .push(Box::new(hook));
+            .push(Rc::new(hook));
     }
 
     pub(crate) fn notify_shortcut_settings_changed(&self, shortcuts: &HashMap<String, String>) {
-        for hook in self.shortcut_settings_hooks.borrow().iter() {
+        // B18: snapshot the hooks before calling them — a hook may
+        // subscribe another hook, which would panic on the borrow.
+        let hooks = self.shortcut_settings_hooks.borrow().clone();
+        for hook in &hooks {
             hook(shortcuts);
         }
     }
 
     pub(crate) fn apply_app_settings(&self, settings: &crate::session::AppSettings) {
+        apply_theme(&settings.theme);
         self.state.borrow_mut().apply_runtime_settings(settings);
         self.notify_shortcut_settings_changed(&settings.shortcuts);
         self.notify_state_changed();
     }
 
     pub(crate) fn notify_state_changed(&self) {
-        for hook in self.state_change_hooks.borrow().iter() {
+        // B18: snapshot the hooks before calling them — a hook may
+        // subscribe another hook, which would panic on the borrow.
+        let hooks = self.state_change_hooks.borrow().clone();
+        for hook in &hooks {
             hook();
         }
     }
 
     pub(crate) fn open_document(&self, path: PathBuf) {
+        // B10: validate the content before recording anything — the
+        // old code wrote the recents/last-document entries first and
+        // only failed later, in the render worker, with a generic
+        // message. Encrypted PDFs get a clear message instead of a
+        // cryptic render error (B2/F1 proper support is separate work).
+        if let Err(error) = crate::engine::validate_pdf_content(&path) {
+            self.status.set_text(&error);
+            return;
+        }
+        self.open_document_validated(path);
+    }
+
+    /// Opens a document that was already validated (by
+    /// `open_document_in_new_tab`, which validates before creating the
+    /// tab so a bad file leaves no empty tab behind).
+    pub(crate) fn open_document_validated(&self, path: PathBuf) {
         remember_last_document(&path);
         self.search_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -376,16 +557,22 @@ impl ViewerController {
         {
             let sender = self.page_sizes_sender.clone();
             let path_for_sizes = path.clone();
-            let _ = std::thread::Builder::new()
+            *self.page_sizes_in_flight.borrow_mut() = Some(path.clone());
+            let spawned = std::thread::Builder::new()
                 .name("gpdfview-page-sizes".into())
                 .spawn(move || {
-                    if let Ok(sizes) = crate::engine::document_page_sizes(&path_for_sizes) {
-                        let _ = sender.send(PageSizesResponse {
-                            path: path_for_sizes,
-                            sizes,
-                        });
-                    }
+                    // Always answer, even on error (empty sizes): the poll
+                    // loop clears the in-flight flag on any response (B15).
+                    let sizes = crate::engine::document_page_sizes(&path_for_sizes)
+                        .unwrap_or_default();
+                    let _ = sender.send(PageSizesResponse {
+                        path: path_for_sizes,
+                        sizes,
+                    });
                 });
+            if spawned.is_err() {
+                *self.page_sizes_in_flight.borrow_mut() = None;
+            }
         }
         self.request_render(path, page_index, scale, rotation);
         // Keyboard shortcuts live on the drawing area: give it focus so
@@ -527,7 +714,8 @@ impl ViewerController {
 
     pub(crate) fn show_settings_dialog(&self) {
         let settings = load_app_settings();
-        let dialog = crate::dialogs::build_settings_dialog(&self.window, settings, self.clone());
+        let dialog =
+            crate::dialogs::build_settings_dialog(&self.window, settings, Some(self.clone()));
         dialog.present();
     }
 
@@ -552,6 +740,55 @@ impl ViewerController {
     pub(crate) fn search_current_page(&self) {
         search_current_page(self);
         self.notify_state_changed();
+    }
+
+    /// Debounced search (B23): toggling "diferenciar maiúsculas" or
+    /// "palavras inteiras" used to spawn a search thread per toggle —
+    /// with the thread-per-call model, rapid toggles stacked up. This
+    /// waits 250 ms after the last toggle before searching; the
+    /// explicit search button still searches immediately.
+    pub(crate) fn search_current_page_debounced(&self) {
+        let generation = self
+            .search_debounce_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let weak = self.weak_self.borrow().clone();
+        let debounce_generation = self.search_debounce_generation.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            if debounce_generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return gtk::glib::ControlFlow::Break;
+            }
+            if let Some(controller) = weak.upgrade() {
+                controller.search_current_page();
+            }
+            gtk::glib::ControlFlow::Break
+        });
+    }
+
+    /// Debounced page navigation from the page spin (B46): typing
+    /// "477" used to navigate on every keystroke (4, 47, 477 — three
+    /// renders, and the view jumped while the user was still typing).
+    /// This waits 300 ms after the last change and navigates once, to
+    /// the final value.
+    pub(crate) fn navigate_to_page_debounced(&self, target_page: i32) {
+        let generation = self
+            .spin_debounce_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let weak = self.weak_self.borrow().clone();
+        let debounce_generation = self.spin_debounce_generation.clone();
+        gtk::glib::timeout_add_local(std::time::Duration::from_millis(300), move || {
+            if debounce_generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return gtk::glib::ControlFlow::Break;
+            }
+            if let Some(controller) = weak.upgrade() {
+                if target_page != controller.state.borrow().page_index {
+                    controller.navigate_to(target_page);
+                }
+                controller.notify_state_changed();
+            }
+            gtk::glib::ControlFlow::Break
+        });
     }
 
     pub(crate) fn focus_global_search_result(&self, index: usize) {
@@ -700,6 +937,9 @@ impl ViewerController {
                 self.status.set_text(
                     "Imprimindo… Clique no botão da impressora para cancelar.",
                 );
+                // B15: the poll loop must run while the job is active so
+                // its completion is picked up.
+                self.ensure_poll_running();
                 Ok(())
             }
             Err(error) => Err(error),
@@ -1417,6 +1657,11 @@ mod tests {
 
     #[test]
     fn recent_documents_are_kept_unique_and_recent_first() {
+        // `normalize_recent_paths` keeps the FIRST occurrence: callers
+        // insert the document just opened at index 0, so the first
+        // occurrence is the most recent one (B59). The previous
+        // expectation ([beta, alpha, gamma]) kept the LAST occurrence,
+        // which would demote a just-reopened document behind older ones.
         let paths = vec![
             PathBuf::from("/tmp/alpha.pdf"),
             PathBuf::from("/tmp/beta.pdf"),
@@ -1427,8 +1672,8 @@ mod tests {
         assert_eq!(
             result,
             vec![
-                PathBuf::from("/tmp/beta.pdf"),
                 PathBuf::from("/tmp/alpha.pdf"),
+                PathBuf::from("/tmp/beta.pdf"),
                 PathBuf::from("/tmp/gamma.pdf"),
             ]
         );
@@ -1661,7 +1906,10 @@ pub fn run() {
         .application_id("io.github.eltonfabricio10.gpdfview")
         .build();
     app.connect_startup(|_| {
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        // B40: follow the system theme by default (the old code forced
+        // dark with no way to change it); the choice lives in the
+        // settings dialog.
+        apply_theme(&crate::session::load_app_settings().theme);
     });
     app.set_flags(gio::ApplicationFlags::HANDLES_OPEN);
     let controller_slot = Rc::new(RefCell::new(None::<Rc<ViewerController>>));
@@ -1694,20 +1942,32 @@ pub fn run() {
         };
 
         for file in files {
+            // B4: errors go to the active tab's status line, not to
+            // the first controller ever created.
+            let status_for_errors = tab_manager
+                .borrow()
+                .active_controller()
+                .map(|active| active.status.clone())
+                .unwrap_or_else(|| controller.status.clone());
             let Some(path) = file.path() else {
-                controller
-                    .status
-                    .set_text("Somente arquivos PDF locais são aceitos.");
+                status_for_errors.set_text("Somente arquivos PDF locais são aceitos.");
                 continue;
             };
+            // B44: compare the extension as bytes — a non-UTF-8 file
+            // name used to be silently rejected.
             if !path
                 .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+                .is_some_and(|extension| extension.as_encoded_bytes().eq_ignore_ascii_case(b"pdf"))
             {
-                controller
-                    .status
-                    .set_text("Somente arquivos PDF são aceitos.");
+                status_for_errors.set_text("Somente arquivos PDF são aceitos.");
+                continue;
+            }
+
+            // B6 follow-up: the session resume may already have
+            // opened this file — opening it again from the command
+            // line used to create a duplicate tab.
+            if tab_manager.borrow().has_open_path(&path) {
+                status_for_errors.set_text("O documento já está aberto.");
                 continue;
             }
 
@@ -1722,16 +1982,33 @@ pub fn run() {
                     search_host: controller.search_host.clone(),
                     menu_bar: controller.menu_bar.clone(),
                     header: controller.header.clone(),
+                    fullscreen_active: controller.fullscreen_active.clone(),
+                    sidebar: controller.sidebar.clone(),
+                    auxiliary_sidebar: controller.auxiliary_sidebar.clone(),
+                    presentation_sidebar_was_visible: controller
+                        .presentation_sidebar_was_visible
+                        .clone(),
+                    presentation_aux_was_visible: controller
+                        .presentation_aux_was_visible
+                        .clone(),
                 },
                 path,
             ) {
-                controller
-                    .status
-                    .set_text(&format!("Não foi possível abrir o PDF: {error}"));
+                status_for_errors.set_text(&format!("Não foi possível abrir o PDF: {error}"));
             }
         }
     });
     app.run();
+}
+
+pub(crate) fn apply_theme(theme: &str) {
+    // B40: "system" follows the desktop; "light"/"dark" force it.
+    let scheme = match theme {
+        "light" => adw::ColorScheme::ForceLight,
+        "dark" => adw::ColorScheme::ForceDark,
+        _ => adw::ColorScheme::Default,
+    };
+    adw::StyleManager::default().set_color_scheme(scheme);
 }
 
 pub(crate) fn new_worker_pair() -> Result<(Rc<PdfRenderer>, Rc<PrintService>), String> {

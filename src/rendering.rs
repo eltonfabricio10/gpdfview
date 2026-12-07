@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk4::cairo::{Format, ImageSurface};
 use gtk4::prelude::*;
@@ -9,7 +9,6 @@ use gtk4::prelude::*;
 use crate::app::{CachedPageMetadata, ViewerController};
 use crate::engine::{RenderResult, RenderedPage};
 use crate::layout::{continuous_content_height, continuous_content_height_for_sizes};
-use crate::session::remember_document_view;
 use crate::viewer_state::apply_render_request;
 use crate::viewer_state::LayoutMode;
 
@@ -163,6 +162,8 @@ pub(crate) fn request_render(
     scale: f64,
     rotation: i32,
 ) {
+    // B15: the poll loop must run while a render (or prefetch) is in flight.
+    controller.ensure_poll_running();
     let (page_index, scale, rotation) = {
         let mut state = controller.state.borrow_mut();
         let request_path = path.clone();
@@ -239,9 +240,16 @@ pub(crate) fn request_render(
         controller.area.queue_draw();
         controller.status.set_text("Página carregada do cache.");
         // B20: a cached navigation still persists the view, so reopening
-        // the document resumes on this page.
+        // the document resumes on this page. Debounced (B24): the write
+        // happens in the poll loop, 500 ms after the last navigation.
         let layout_mode = controller.state.borrow().layout_mode;
-        remember_document_view(&path, page_index, scale, rotation, layout_mode.as_str());
+        controller.schedule_remember_document_view(
+            path.clone(),
+            page_index,
+            scale,
+            rotation,
+            layout_mode.as_str(),
+        );
         let page_count = controller.state.borrow().page_count;
         controller.schedule_prefetch(path, page_index, page_count, scale, generation, rotation);
         return;
@@ -382,8 +390,10 @@ pub(crate) fn present_page(controller: &ViewerController, page: RenderedPage) {
     let generation = controller.state.borrow().generation;
     if let Some(path) = path {
         let state = controller.state.borrow();
-        remember_document_view(
-            &path,
+        // B24: debounced — the write happens in the poll loop, 500 ms
+        // after the last navigation.
+        controller.schedule_remember_document_view(
+            path.clone(),
             state.page_index,
             state.scale,
             state.rotation,
@@ -613,10 +623,72 @@ pub(crate) fn set_split_sync(controller: &ViewerController, sync: bool) {
 }
 
 pub(crate) fn poll(controller: &ViewerController) {
-    while let Ok(result) = controller.renderer.try_recv() {
-        match result {
-            RenderResult::Page(page) => controller.present_page(page),
-            RenderResult::Error(error) => controller.show_error(error),
+    // B3: a dead render worker used to fail silently — renders queued
+    // forever behind "Renderizando página…". Detect the death, warn
+    // the user, restart the worker and re-request the current page.
+    // Restarts are throttled (10 s) so a page that kills the worker on
+    // every render does not spin a restart loop.
+    if !controller.renderer.worker_alive() && controller.state.borrow().path.is_some() {
+        let recently_restarted = controller
+            .worker_restarted_at
+            .borrow()
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        if !recently_restarted {
+            match controller.renderer.restart_worker() {
+                Ok(()) => {
+                    *controller.worker_restarted_at.borrow_mut() = Some(Instant::now());
+                    controller.status.set_text(
+                        "O renderizador foi interrompido e reiniciado. Renderizando a página novamente…",
+                    );
+                    let (path, page_index, scale, rotation) = {
+                        let state = controller.state.borrow();
+                        (
+                            state.path.clone(),
+                            state.page_index,
+                            state.scale,
+                            state.rotation,
+                        )
+                    };
+                    if let Some(path) = path {
+                        controller.request_render(path, page_index, scale, rotation);
+                    }
+                }
+                Err(error) => {
+                    controller.status.set_text(&format!(
+                        "O renderizador foi interrompido e não pôde ser reiniciado: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Render timeout: a worker stuck on a pathological page left
+    // "Renderizando página…" on screen forever. After 30 s, say so
+    // visibly (once) instead of spinning.
+    let render_timed_out = {
+        let mut state = controller.state.borrow_mut();
+        match state.request_started {
+            Some(started) if started.elapsed() > Duration::from_secs(30) => {
+                state.request_started = None;
+                true
+            }
+            _ => false,
+        }
+    };
+    if render_timed_out {
+        controller.status.set_text(
+            "A renderização da página está demorando mais que o esperado (30 s). Se ela não aparecer, feche e reabra o aplicativo.",
+        );
+    }
+
+    // Drain render responses. `Disconnected` means the worker died
+    // between the check above and now — the next poll recovers it.
+    loop {
+        match controller.renderer.try_recv() {
+            Ok(RenderResult::Page(page)) => controller.present_page(page),
+            Ok(RenderResult::Error(error)) => controller.show_error(error),
+            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
         }
     }
     loop {
@@ -663,6 +735,11 @@ pub(crate) fn poll(controller: &ViewerController) {
         .try_iter()
         .collect::<Vec<_>>();
     for response in search_responses {
+        // B15: any response ends the in-flight search of its own
+        // generation; a stale response must not clear a newer search.
+        if response.generation == controller.search_in_flight.get() {
+            controller.search_in_flight.set(0);
+        }
         let current_generation = controller.search_generation.load(Ordering::Relaxed);
         let current_path = controller.state.borrow().path.clone();
         let current_query = controller.state.borrow().search_query.clone();
@@ -688,6 +765,10 @@ pub(crate) fn poll(controller: &ViewerController) {
         .try_iter()
         .collect::<Vec<_>>();
     for response in page_sizes {
+        // B15: the response of the load in flight clears the flag.
+        if controller.page_sizes_in_flight.borrow().as_ref() == Some(&response.path) {
+            *controller.page_sizes_in_flight.borrow_mut() = None;
+        }
         let (current_path, page_count) = {
             let state = controller.state.borrow();
             (state.path.clone(), state.page_count)
@@ -701,6 +782,20 @@ pub(crate) fn poll(controller: &ViewerController) {
         controller.state.borrow_mut().page_sizes = response.sizes;
         update_canvas_size(controller);
         controller.area.queue_draw();
+    }
+
+    // B24: flush the debounced document view 500 ms after the last
+    // navigation (closing flushes immediately, in
+    // `clear_document_after_close`).
+    let flush_view = controller
+        .pending_view
+        .borrow()
+        .as_ref()
+        .is_some_and(|(queued_at, _, _, _, _, _)| {
+            queued_at.elapsed() > Duration::from_millis(500)
+        });
+    if flush_view {
+        controller.flush_pending_document_view();
     }
 }
 
@@ -762,6 +857,11 @@ pub(crate) fn search_current_page(controller: &ViewerController) {
     let progress_sender = controller.search_progress_sender.clone();
     let progress_path = path.clone();
     let cancellation_generation = controller.search_generation.clone();
+    // B15: the poll loop must run while the search thread works, and
+    // the flag is generation-scoped so a stale response cannot clear a
+    // newer search.
+    controller.search_in_flight.set(generation);
+    controller.ensure_poll_running();
     if let Err(error) = thread::Builder::new()
         .name("gpdfview-search".into())
         .spawn(move || {
@@ -788,6 +888,7 @@ pub(crate) fn search_current_page(controller: &ViewerController) {
             });
         })
     {
+        controller.search_in_flight.set(0);
         controller
             .status
             .set_text(&format!("Não foi possível iniciar a busca: {error}"));

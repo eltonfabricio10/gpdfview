@@ -53,6 +53,9 @@ pub struct AppSettings {
     pub default_layout: String,
     pub split_sync: bool,
     pub zoom_step: f64,
+    /// "system" (follow the desktop), "light" or "dark" (B40). The old
+    /// code forced dark with no way to change it.
+    pub theme: String,
     pub shortcuts: HashMap<String, String>,
 }
 
@@ -64,12 +67,32 @@ pub fn normalize_zoom_step(value: f64) -> f64 {
     }
 }
 
+/// Only these theme values are accepted from the settings file (B39):
+/// anything else falls back to following the system.
+pub fn normalize_theme(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => "system".to_string(),
+    }
+}
+
+/// Only these layout ids are accepted from the settings file (B39).
+pub fn normalize_layout(value: &str) -> String {
+    match value.trim() {
+        "continuous" => "continuous".to_string(),
+        "two-page" => "two-page".to_string(),
+        _ => "single".to_string(),
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             default_layout: "single".to_string(),
             split_sync: true,
             zoom_step: 0.1,
+            theme: "system".to_string(),
             shortcuts: default_shortcuts(),
         }
     }
@@ -83,6 +106,9 @@ pub fn default_shortcuts() -> HashMap<String, String> {
         ("toggle_presentation".to_string(), "F5".to_string()),
         ("next_page".to_string(), "PageDown".to_string()),
         ("previous_page".to_string(), "PageUp".to_string()),
+        // B54: first/last page are now remappable (defaults Home/End).
+        ("first_page".to_string(), "Home".to_string()),
+        ("last_page".to_string(), "End".to_string()),
         ("zoom_in".to_string(), "Plus".to_string()),
         ("zoom_out".to_string(), "Minus".to_string()),
         ("fit_width".to_string(), "F".to_string()),
@@ -101,6 +127,7 @@ pub fn try_save_app_settings_for_home(home: &Path, settings: &AppSettings) -> Re
         format!("default_layout={}", settings.default_layout),
         format!("split_sync={}", settings.split_sync),
         format!("zoom_step={}", normalize_zoom_step(settings.zoom_step)),
+        format!("theme={}", normalize_theme(&settings.theme)),
     ];
     let mut shortcuts = settings.shortcuts.clone();
     for (action, value) in shortcuts.iter_mut() {
@@ -136,8 +163,17 @@ pub fn load_app_settings_for_home(home: &Path) -> AppSettings {
             continue;
         };
         match key {
-            "default_layout" => settings.default_layout = value.to_string(),
-            "split_sync" => settings.split_sync = value.eq_ignore_ascii_case("true"),
+            "default_layout" => settings.default_layout = normalize_layout(value),
+            // B39: a garbage value used to become `false` silently
+            // ("maybe" is not "true"). Only true/false are accepted.
+            "split_sync" => {
+                if value.eq_ignore_ascii_case("true") {
+                    settings.split_sync = true;
+                } else if value.eq_ignore_ascii_case("false") {
+                    settings.split_sync = false;
+                }
+            }
+            "theme" => settings.theme = normalize_theme(value),
             "zoom_step" => {
                 if let Ok(parsed) = value.parse::<f64>() {
                     settings.zoom_step = normalize_zoom_step(parsed);
@@ -145,7 +181,11 @@ pub fn load_app_settings_for_home(home: &Path) -> AppSettings {
             }
             _ if key.starts_with("shortcut:") => {
                 let action = key.trim_start_matches("shortcut:");
-                if !action.is_empty() {
+                // B39: a malformed shortcut in the file used to replace
+                // the working default with garbage. Keep the default.
+                if !action.is_empty()
+                    && crate::dialogs::normalized_shortcut(value).is_some()
+                {
                     settings
                         .shortcuts
                         .insert(action.to_string(), value.to_string());
@@ -304,9 +344,17 @@ pub fn last_window_state_for_home(home: &Path) -> Option<(bool, bool)> {
     let mut is_maximized = None;
     let mut is_fullscreen = None;
     for line in content.lines() {
+        // B17: one malformed line used to discard the whole file (`?`
+        // inside the loop returned None). Skip bad lines instead.
         let mut parts = line.splitn(2, '=');
-        let key = parts.next()?.trim();
-        let value = parts.next()?.trim();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(value) = parts.next() else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
         match key {
             "maximized" => is_maximized = Some(value == "1" || value.eq_ignore_ascii_case("true")),
             "fullscreen" => {
@@ -391,11 +439,15 @@ pub fn read_session_entries(path: &Path) -> Vec<PathBuf> {
 }
 
 pub fn normalize_recent_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    // B45: spellings of the same file ("./doc.pdf", "doc.pdf",
+    // "/home/x/../x/doc.pdf") used to live side by side in Recentes.
+    // Canonicalizing collapses them to one entry.
     let mut seen = std::collections::HashSet::new();
     let mut unique = Vec::new();
     for path in paths {
-        if seen.insert(path.clone()) {
-            unique.push(path);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if seen.insert(canonical.clone()) {
+            unique.push(canonical);
         }
     }
     unique
@@ -410,7 +462,18 @@ pub fn remember_recent_document(path: &Path) {
 }
 
 pub fn newest_valid_recent_document(paths: &[PathBuf]) -> Option<PathBuf> {
-    paths.iter().find(|path| path.exists()).cloned()
+    // B38: a directory (or a non-PDF file) used to be accepted as the
+    // document to resume, and the open then failed. Same predicate as
+    // `last_opened_document_for_home`.
+    paths
+        .iter()
+        .find(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+        })
+        .cloned()
 }
 
 pub fn load_recent_documents() -> Vec<PathBuf> {
@@ -453,9 +516,12 @@ fn normalize_bookmark_path(path: &Path) -> PathBuf {
 }
 
 fn write_app_bookmarks(home: &Path, entries: &[AppBookmark]) {
+    // B37: bookmarks of deleted files accumulated forever. Prune them
+    // on every write; the file only grows with documents that exist.
     let file = bookmarks_file_for_home(home);
     let content = entries
         .iter()
+        .filter(|entry| entry.path.is_file())
         .map(|entry| {
             format!(
                 "{}\t{}\t{}",
@@ -617,9 +683,14 @@ fn read_document_states(home: &Path) -> HashMap<String, PersistedDocumentView> {
 }
 
 fn write_document_states(home: &Path, states: &HashMap<String, PersistedDocumentView>) {
+    // B37: views of deleted files accumulated forever. Prune them on
+    // every write; the file only grows with documents that exist.
     let file = document_state_file(home);
     let mut lines = Vec::new();
     for (path, state) in states {
+        if !Path::new(path).is_file() {
+            continue;
+        }
         lines.push(format!(
             "{}\t{}\t{}\t{}\t{}",
             path, state.page_index, state.scale, state.rotation, state.layout_mode
@@ -764,6 +835,7 @@ mod tests {
             default_layout: "continuous".to_string(),
             split_sync: true,
             zoom_step: 0.12,
+            theme: "dark".to_string(),
             shortcuts: HashMap::from([("open_file".to_string(), "Ctrl+O".to_string())]),
         };
 
@@ -771,6 +843,7 @@ mod tests {
         let restored = load_app_settings_for_home(&home);
         assert_eq!(restored.default_layout, "continuous");
         assert!(restored.split_sync);
+        assert_eq!(restored.theme, "dark");
         assert_eq!(
             restored.shortcuts.get("open_file").map(String::as_str),
             Some("Ctrl+O")
@@ -843,6 +916,148 @@ mod tests {
         remember_window_state_for_home(&home, false, true);
         assert_eq!(last_window_state_for_home(&home), Some((false, true)));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn window_state_survives_a_malformed_line() {
+        // B17: one bad line used to discard the whole file.
+        let base = std::env::temp_dir().join(format!(
+            "gpdfview-window-state-bad-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch available")
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let storage = session_storage_dir_for(&home);
+        let _ = fs::create_dir_all(&storage);
+        fs::write(
+            storage.join("window_state.txt"),
+            "maximized=1\nthis line has no equals sign\nfullscreen=1\n",
+        )
+        .expect("write malformed window state");
+
+        assert_eq!(last_window_state_for_home(&home), Some((true, true)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn garbage_settings_values_fall_back_to_defaults() {
+        // B39: "maybe" is not a boolean, "sideways" is not a layout,
+        // "Ctrl+Banana" is not a shortcut.
+        let base = std::env::temp_dir().join(format!(
+            "gpdfview-settings-garbage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch available")
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let storage = session_storage_dir_for(&home);
+        let _ = fs::create_dir_all(&storage);
+        fs::write(
+            storage.join("app_settings.txt"),
+            "default_layout=sideways\nsplit_sync=maybe\ntheme=neon\nzoom_step=0.12\nshortcut:open_file=Ctrl+Banana\nshortcut:next_page=PageDown\n",
+        )
+        .expect("write garbage settings");
+
+        let restored = load_app_settings_for_home(&home);
+        assert_eq!(restored.default_layout, "single");
+        assert!(restored.split_sync, "garbage must keep the default (true)");
+        assert_eq!(restored.theme, "system");
+        assert_eq!(
+            restored.shortcuts.get("open_file").map(String::as_str),
+            Some("Ctrl+O"),
+            "an invalid shortcut must keep its default"
+        );
+        assert_eq!(
+            restored.shortcuts.get("next_page").map(String::as_str),
+            Some("PageDown")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn newest_valid_recent_document_rejects_directories_and_non_pdfs() {
+        // B38: a directory named x.pdf used to be "restored".
+        let base = std::env::temp_dir().join(format!(
+            "gpdfview-newest-valid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch available")
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&base);
+        let directory = base.join("folder.pdf");
+        let _ = fs::create_dir_all(&directory);
+        let text = base.join("notes.txt");
+        fs::write(&text, b"text").expect("create text file");
+        let real = base.join("real.pdf");
+        fs::write(&real, b"pdf").expect("create pdf file");
+
+        assert_eq!(
+            newest_valid_recent_document(&[directory.clone(), text.clone(), real.clone()]),
+            Some(real)
+        );
+        assert_eq!(newest_valid_recent_document(&[directory, text]), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn document_views_of_deleted_files_are_pruned() {
+        // B37: views of deleted files used to accumulate forever.
+        let base = std::env::temp_dir().join(format!(
+            "gpdfview-docstate-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch available")
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let docs = home.join("docs");
+        let _ = fs::create_dir_all(&docs);
+        let gone = docs.join("gone.pdf");
+        let kept = docs.join("kept.pdf");
+        let _ = fs::write(&gone, b"pdf");
+        let _ = fs::write(&kept, b"pdf");
+
+        remember_document_view_for_home(&home, &gone, 3, 1.0, 0, "single");
+        remember_document_view_for_home(&home, &kept, 5, 1.0, 0, "single");
+        fs::remove_file(&gone).expect("delete one document");
+        // Saving another view rewrites the file and prunes the deleted one.
+        remember_document_view_for_home(&home, &kept, 6, 1.0, 0, "single");
+
+        assert_eq!(load_document_view_for_home(&home, &gone), None);
+        assert_eq!(
+            load_document_view_for_home(&home, &kept).map(|view| view.page_index),
+            Some(6)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recent_paths_collapse_spellings_of_the_same_file() {
+        // B45: "./doc.pdf" and "doc.pdf" used to be two recents.
+        let base = std::env::temp_dir().join(format!(
+            "gpdfview-recents-canon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix epoch available")
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&base);
+        let doc = base.join("doc.pdf");
+        fs::write(&doc, b"pdf").expect("create doc");
+        let spelled = base.join(".").join("doc.pdf");
+
+        let result = normalize_recent_paths(vec![doc.clone(), spelled]);
+        assert_eq!(result, vec![doc]);
         let _ = fs::remove_dir_all(&base);
     }
 }

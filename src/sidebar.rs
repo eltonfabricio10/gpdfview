@@ -202,6 +202,27 @@ fn sidebar_available_width(pages_flow: &gtk4::FlowBox) -> i32 {
 struct SidebarOpenContext {
     open_document: OpenDocumentContext,
     status: gtk4::Label,
+    // B21: set after the Recentes/Favoritos lists are built; called
+    // after a favorite is toggled and when the open document changes,
+    // so the lists always show the current recents/favorites instead
+    // of the snapshot taken at boot.
+    refresh_lists: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+}
+
+/// Rebuilds a Recentes/Favoritos list from the current session data
+/// (B21). Non-UTF-8 file names show their lossy form instead of the
+/// "Documento" fallback (B44).
+fn populate_sidebar_list(list: &gtk4::ListBox, paths: Vec<PathBuf>, context: &SidebarOpenContext) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    for path in paths {
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Documento".to_string());
+        append_sidebar_entry(list, path, &label, context);
+    }
 }
 
 fn page_range_for_sidebar(page_count: i32, current_page: i32) -> Vec<i32> {
@@ -235,9 +256,14 @@ fn append_sidebar_entry(
     let star = gtk4::ToggleButton::with_label("★");
     star.set_active(is_favorite_document(&path));
     let star_path = path.clone();
+    let star_refresh = context.refresh_lists.clone();
     star.connect_toggled(move |button| {
         let was_favorite = toggle_favorite_document(&star_path);
         button.set_active(was_favorite);
+        // B21: the favorites list changes with this toggle.
+        if let Some(refresh) = star_refresh.borrow().as_ref() {
+            refresh();
+        }
     });
     row_box.append(&star);
     row.set_child(Some(&row_box));
@@ -246,9 +272,16 @@ fn append_sidebar_entry(
     let row_context = context.clone();
     row.connect_activate(move |_| {
         if let Err(error) = open_document_in_new_tab(&row_context.open_document, row_path.clone()) {
-            row_context
-                .status
-                .set_text(&format!("Não foi possível reabrir o PDF: {error}"));
+            // Prefer the active tab's status line; fall back to the
+            // status label captured at boot (B4).
+            let status = row_context
+                .open_document
+                .tab_manager
+                .borrow()
+                .active_controller()
+                .map(|controller| controller.status.clone())
+                .unwrap_or_else(|| row_context.status.clone());
+            status.set_text(&format!("Não foi possível reabrir o PDF: {error}"));
         }
     });
 
@@ -759,6 +792,10 @@ fn refresh_outline_current(list: &gtk4::ListBox, current_page: i32) {
             return;
         }
     }
+    // No outline entry covers this page (e.g. a chapter boundary):
+    // clear the stale selection instead of leaving it pointing at
+    // the previous chapter.
+    list.unselect_all();
 }
 
 fn populate_outline_list(
@@ -1184,8 +1221,16 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
             search_host,
             menu_bar: controller.menu_bar.clone(),
             header: controller.header.clone(),
+            fullscreen_active: controller.fullscreen_active.clone(),
+            sidebar: controller.sidebar.clone(),
+            auxiliary_sidebar: controller.auxiliary_sidebar.clone(),
+            presentation_sidebar_was_visible: controller
+                .presentation_sidebar_was_visible
+                .clone(),
+            presentation_aux_was_visible: controller.presentation_aux_was_visible.clone(),
         },
         status: controller.status.clone(),
+        refresh_lists: Rc::new(RefCell::new(None)),
     };
 
     let sidebar_root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1419,14 +1464,7 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     let recent_list = gtk4::ListBox::new();
     recent_list.set_selection_mode(gtk4::SelectionMode::Single);
     recent_list.set_css_classes(&["boxed-list"]);
-    for path in load_recent_documents() {
-        let label = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Documento")
-            .to_string();
-        append_sidebar_entry(&recent_list, path, &label, &open_context);
-    }
+    populate_sidebar_list(&recent_list, load_recent_documents(), &open_context);
     let recent_section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let recent_title = gtk4::Label::new(Some("<b>Recentes</b>"));
     recent_title.set_use_markup(true);
@@ -1438,14 +1476,11 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     let favorites_list = gtk4::ListBox::new();
     favorites_list.set_selection_mode(gtk4::SelectionMode::Single);
     favorites_list.set_css_classes(&["boxed-list"]);
-    for path in load_favorite_documents() {
-        let label = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Documento")
-            .to_string();
-        append_sidebar_entry(&favorites_list, path, &label, &open_context);
-    }
+    populate_sidebar_list(
+        &favorites_list,
+        load_favorite_documents(),
+        &open_context,
+    );
     let favorites_section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let favorites_title = gtk4::Label::new(Some("<b>Favoritos</b>"));
     favorites_title.set_use_markup(true);
@@ -1453,6 +1488,20 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     favorites_section.append(&favorites_title);
     favorites_section.append(&favorites_list);
     auxiliary_stack.add_titled(&favorites_section, Some("favorites"), "Favoritos");
+
+    // B21: refresh both lists on demand — opening a new document
+    // adds it to Recentes, toggling a star changes Favoritos.
+    let refresh_recent = recent_list.clone();
+    let refresh_favorites = favorites_list.clone();
+    let refresh_context = open_context.clone();
+    *open_context.refresh_lists.borrow_mut() = Some(Rc::new(move || {
+        populate_sidebar_list(&refresh_recent, load_recent_documents(), &refresh_context);
+        populate_sidebar_list(
+            &refresh_favorites,
+            load_favorite_documents(),
+            &refresh_context,
+        );
+    }));
 
     let app_bookmarks_list = gtk4::ListBox::new();
     app_bookmarks_list.set_selection_mode(gtk4::SelectionMode::Single);
@@ -1490,7 +1539,7 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
     let active_properties = properties_list.clone();
     let active_properties_generation = properties_generation.clone();
     let active_thumbnail = thumbnail_context.clone();
-    let observed_controllers = Rc::new(RefCell::new(std::collections::HashSet::new()));
+    let observed_controllers = Rc::new(RefCell::new(std::collections::HashSet::<u64>::new()));
     let weak_tab_manager = Rc::downgrade(&tab_manager);
     tab_manager
         .borrow()
@@ -1509,7 +1558,10 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
                 active_properties_generation.clone(),
             );
 
-            let controller_id = Rc::as_ptr(&active_controller.state) as usize;
+            // B30: stable controller id — the old code keyed the
+            // "observed" set by the address of `state`, which a
+            // reused allocation could collide with.
+            let controller_id = active_controller.id;
             if !observed_controllers.borrow_mut().insert(controller_id) {
                 return;
             }
@@ -1535,6 +1587,9 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
                 Rc::new(RefCell::new((String::new(), 0usize, 0usize)));
             let observed_bookmarks =
                 Rc::new(RefCell::new((None::<PathBuf>, 0usize)));
+            // B21: refresh Recentes/Favoritos when the open document
+            // changes (the closure is set after the lists are built).
+            let refresh_lists = open_context.refresh_lists.clone();
             active_controller.subscribe_state_changes(move || {
                 let Some(manager) = manager.upgrade() else {
                     return;
@@ -1572,6 +1627,10 @@ pub fn build_sidebar(context: &SidebarBuildContext) -> (gtk4::Box, gtk4::Box) {
                         &controller,
                         properties_generation.clone(),
                     );
+                    // B21: a new document joins Recentes.
+                    if let Some(refresh) = refresh_lists.borrow().as_ref() {
+                        refresh();
+                    }
                 } else {
                     refresh_outline_current(&outline, current_page);
                 }

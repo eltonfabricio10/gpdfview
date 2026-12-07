@@ -7,7 +7,7 @@ use libadwaita as adw;
 
 use crate::app::{create_document_controller, new_worker_pair, ViewerController};
 use crate::document_tabs::DocumentTabManager;
-use crate::session::{remember_last_directory, remember_recent_document};
+use crate::session::remember_last_directory;
 use crate::window::DocumentControllerParams;
 
 pub(crate) fn selected_pdf_paths(model: &gtk4::gio::ListModel) -> Vec<PathBuf> {
@@ -22,10 +22,12 @@ pub(crate) fn selected_pdf_paths(model: &gtk4::gio::ListModel) -> Vec<PathBuf> {
         let Some(path) = file.path() else {
             continue;
         };
-        let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if ext.eq_ignore_ascii_case("pdf") {
+        // B44: compare the extension as bytes, not via `to_str()` —
+        // a non-UTF-8 file name used to be silently dropped.
+        if path
+            .extension()
+            .is_some_and(|extension| extension.as_encoded_bytes().eq_ignore_ascii_case(b"pdf"))
+        {
             selected.push(path);
         }
     }
@@ -43,17 +45,27 @@ pub(crate) struct OpenDocumentContext {
     pub search_host: gtk4::Box,
     pub menu_bar: gtk4::Box,
     pub header: gtk4::HeaderBar,
+    /// Shared fullscreen flag (B26): one Rc for the whole window.
+    pub fullscreen_active: Rc<std::cell::Cell<bool>>,
+    /// The window's sidebars (M3): presentation hides them.
+    pub sidebar: Rc<RefCell<Option<gtk4::Box>>>,
+    pub auxiliary_sidebar: Rc<RefCell<Option<gtk4::Box>>>, 
+    /// Whether each sidebar was visible before presentation (M3).
+    pub presentation_sidebar_was_visible: Rc<std::cell::Cell<bool>>,
+    pub presentation_aux_was_visible: Rc<std::cell::Cell<bool>>,
 }
 
 pub(crate) fn open_document_in_new_tab(
     context: &OpenDocumentContext,
     path: PathBuf,
 ) -> Result<Rc<ViewerController>, String> {
+    // B10: validate before creating the tab, so a bad file does not
+    // leave an empty tab behind.
+    crate::engine::validate_pdf_content(&path)?;
     let filename = path
         .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Document")
-        .to_string();
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Documento".to_string());
     let (renderer, printer) = new_worker_pair()?;
     let new_controller = create_document_controller(DocumentControllerParams {
         app: context.app.clone(),
@@ -61,13 +73,21 @@ pub(crate) fn open_document_in_new_tab(
         renderer,
         printer,
         tab_manager: context.tab_manager.clone(),
-        initial_path: Some(path.clone()),
+        // B6: the controller used to open the document once for
+        // `initial_path` and again right below — two parses, two
+        // recents entries, two renders of page 1.
+        initial_path: None,
         title: context.title_label.clone(),
         print_button: context.print_button.clone(),
         toolbar_host: context.toolbar_host.clone(),
         search_host: context.search_host.clone(),
         menu_bar: context.menu_bar.clone(),
         header: context.header.clone(),
+        fullscreen_active: context.fullscreen_active.clone(),
+        sidebar: context.sidebar.clone(),
+        auxiliary_sidebar: context.auxiliary_sidebar.clone(),
+        presentation_sidebar_was_visible: context.presentation_sidebar_was_visible.clone(),
+        presentation_aux_was_visible: context.presentation_aux_was_visible.clone(),
     });
     context.tab_manager.borrow().add_tab_with_path(
         &new_controller.root,
@@ -78,14 +98,18 @@ pub(crate) fn open_document_in_new_tab(
         .tab_manager
         .borrow()
         .register_controller(&new_controller.root, new_controller.clone());
-    remember_recent_document(&path);
-    new_controller.open_document(path);
+    // `open_document` records the recents entry and validates again
+    // (the resume path calls it directly); here the validation above
+    // already ran, so open the pre-validated document.
+    new_controller.open_document_validated(path);
     Ok(new_controller)
 }
 
 pub(crate) fn show_open_dialog(
     context: OpenDocumentContext,
-    controller: Rc<ViewerController>,
+    // B4: `None` when no tab is open — the dialog itself is
+    // window-level; only the status messages need a controller.
+    controller: Option<Rc<ViewerController>>,
     last_directory: Option<PathBuf>,
 ) {
     let dialog = gtk4::FileDialog::builder().title("Abrir PDF").build();
@@ -104,6 +128,7 @@ pub(crate) fn show_open_dialog(
     }
 
     let dialog_parent = context.window.clone();
+    let status_for_errors = controller.as_ref().map(|controller| controller.status.clone());
     dialog.open_multiple(
         Some(&dialog_parent),
         None::<&gtk4::gio::Cancellable>,
@@ -111,9 +136,9 @@ pub(crate) fn show_open_dialog(
             Ok(files) => {
                 let paths = selected_pdf_paths(&files);
                 if paths.is_empty() {
-                    controller
-                        .status
-                        .set_text("Nenhum arquivo PDF foi selecionado.");
+                    if let Some(status) = &status_for_errors {
+                        status.set_text("Nenhum arquivo PDF foi selecionado.");
+                    }
                     return;
                 }
                 for path in paths {
@@ -121,16 +146,24 @@ pub(crate) fn show_open_dialog(
                         remember_last_directory(parent);
                     }
                     if let Err(error) = open_document_in_new_tab(&context, path.clone()) {
-                        controller
-                            .status
-                            .set_text(&format!("Não foi possível abrir o PDF: {error}"));
+                        if let Some(status) = &status_for_errors {
+                            status.set_text(&format!("Não foi possível abrir o PDF: {error}"));
+                        } else {
+                            eprintln!("Não foi possível abrir o PDF: {error}");
+                        }
                     }
                 }
             }
             Err(error) if error.matches(gtk4::gio::IOErrorEnum::Cancelled) => {}
-            Err(error) => controller.status.set_text(&format!(
-                "Não foi possível abrir o seletor de arquivos: {error}"
-            )),
+            Err(error) => {
+                if let Some(status) = &status_for_errors {
+                    status.set_text(&format!(
+                        "Não foi possível abrir o seletor de arquivos: {error}"
+                    ));
+                } else {
+                    eprintln!("Não foi possível abrir o seletor de arquivos: {error}");
+                }
+            }
         },
     );
 }

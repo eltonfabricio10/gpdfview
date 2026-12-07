@@ -1,10 +1,29 @@
 use gtk4 as gtk;
 use gtk4::prelude::*;
+use libadwaita::prelude::AdwDialogExt;
 
 use crate::app::ViewerController;
 use crate::session::AppSettings;
 
-fn normalized_shortcut(value: &str) -> Option<String> {
+/// The About window (B51/F17): the old "Sobre" only wrote a line in
+/// the status bar. This is a real dialog and needs no document open,
+/// so the Help menu can show it even with no tab.
+pub(crate) fn show_about_dialog(parent: &libadwaita::ApplicationWindow) {
+    let dialog = libadwaita::AboutDialog::builder()
+        .application_name("gpdfview")
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer_name("Elton Fabrício")
+        .license_type(gtk::License::Gpl20)
+        .comments(
+            "Visualizador de PDF leve, com excelente suporte a impressão, \
+             renderização rápida e cópia de texto. Licença: GPL-2.0-or-later.",
+        )
+        .website("https://github.com/eltonfabricio10/gpdfview")
+        .build();
+    dialog.present(Some(parent.upcast_ref::<gtk::Widget>()));
+}
+
+pub(crate) fn normalized_shortcut(value: &str) -> Option<String> {
     let fragments = value
         .split('+')
         .map(str::trim)
@@ -97,7 +116,15 @@ pub(crate) fn build_document_properties_dialog(
         rows.attach(&name_label, 0, index as i32, 1, 1);
         rows.attach(&value_label, 1, index as i32, 1, 1);
     }
-    content.append(&rows);
+    // B41: long metadata (title, author, producer, path, …) overflowed
+    // the fixed-size window with no way to scroll to it. Only the rows
+    // scroll; the close button stays visible.
+    let scrolled = gtk::ScrolledWindow::new();
+    scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scrolled.set_vexpand(true);
+    scrolled.set_hexpand(true);
+    scrolled.set_child(Some(&rows));
+    content.append(&scrolled);
 
     let close_button = gtk::Button::with_label("Fechar");
     let dialog_for_close = dialog.clone();
@@ -112,7 +139,9 @@ pub(crate) fn build_document_properties_dialog(
 pub(crate) fn build_settings_dialog(
     parent: &impl IsA<gtk::Window>,
     settings: AppSettings,
-    controller: ViewerController,
+    // B4: `None` when no tab is open — saving to the file is still
+    // useful, and the next document opened reads the new settings.
+    controller: Option<ViewerController>,
 ) -> gtk::Window {
     let dialog = gtk::Window::new();
     dialog.set_title(Some("Preferências"));
@@ -174,6 +203,25 @@ pub(crate) fn build_settings_dialog(
     layout_row.append(&layout_combo);
     view_options.append(&layout_row);
 
+    // B40: theme choice (the old code forced dark with no option).
+    let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let theme_label = gtk::Label::new(Some("Tema:"));
+    theme_label.set_width_chars(18);
+    theme_label.set_xalign(0.0);
+    let theme_ids = ["system", "light", "dark"];
+    let theme_labels = ["Seguir o sistema", "Claro", "Escuro"];
+    let theme_model = gtk::StringList::new(&theme_labels);
+    let theme_combo = gtk::DropDown::new(Some(theme_model.clone()), None::<gtk::Expression>);
+    theme_combo.set_selected(
+        theme_ids
+            .iter()
+            .position(|theme| *theme == crate::session::normalize_theme(&settings.theme))
+            .unwrap_or(0) as u32,
+    );
+    theme_row.append(&theme_label);
+    theme_row.append(&theme_combo);
+    view_options.append(&theme_row);
+
     let sync_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let sync_label = gtk::Label::new(Some("Sincronizar painéis divididos"));
     sync_label.set_xalign(0.0);
@@ -214,6 +262,10 @@ pub(crate) fn build_settings_dialog(
         ("focus_search", "Procurar"),
         ("next_page", "Próxima página"),
         ("previous_page", "Página anterior"),
+        // B54: first/last page were hard-coded (Home/End) with no
+        // setting key, so they could not be remapped.
+        ("first_page", "Primeira página"),
+        ("last_page", "Última página"),
         ("toggle_fullscreen", "Tela cheia"),
         ("toggle_presentation", "Apresentação"),
         ("zoom_in", "Zoom +"),
@@ -268,6 +320,8 @@ pub(crate) fn build_settings_dialog(
     let shortcut_entries_for_save = shortcut_entries.clone();
     let layout_combo_for_save = layout_combo.clone();
     let layout_ids_for_save = layout_ids;
+    let theme_combo_for_save = theme_combo.clone();
+    let theme_ids_for_save = theme_ids;
     let zoom_entry_for_save = zoom_entry.clone();
     let sync_switch_for_save = sync_switch.clone();
     let shortcut_error_for_save = shortcut_error.clone();
@@ -319,11 +373,35 @@ pub(crate) fn build_settings_dialog(
             .unwrap_or("single")
             .to_string();
         next_settings.split_sync = sync_switch_for_save.is_active();
-        next_settings.zoom_step = crate::session::normalize_zoom_step(zoom_step);
+        let selected_theme_index = theme_combo_for_save.selected() as usize;
+        next_settings.theme = theme_ids_for_save
+            .get(selected_theme_index)
+            .copied()
+            .unwrap_or("system")
+            .to_string();
+        // B55: the old code clamped silently. Show the adjustment and
+        // put the clamped value back in the field so the user sees it.
+        let clamped_zoom_step = crate::session::normalize_zoom_step(zoom_step);
+        if clamped_zoom_step != zoom_step {
+            zoom_error_for_save.set_text(
+                "O incremento foi ajustado para o intervalo permitido (0,05–1,00).",
+            );
+            zoom_error_for_save.set_visible(true);
+            zoom_entry_for_save.set_text(&clamped_zoom_step.to_string());
+        }
+        next_settings.zoom_step = clamped_zoom_step;
         for ((action, _), value) in shortcut_actions.iter().zip(shortcut_values) {
             next_settings.shortcuts.insert((*action).to_string(), value);
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        // B55: without HOME there is nowhere to save to — refuse
+        // instead of writing into "./.local/share/gpdfview".
+        let Ok(home) = std::env::var("HOME") else {
+            settings_error_for_save.set_text(
+                "Não foi possível determinar a pasta de início (HOME) para salvar as configurações.",
+            );
+            settings_error_for_save.set_visible(true);
+            return;
+        };
         if let Err(error) = crate::session::try_save_app_settings_for_home(
             std::path::Path::new(&home),
             &next_settings,
@@ -335,8 +413,10 @@ pub(crate) fn build_settings_dialog(
             return;
         }
         settings_error_for_save.set_visible(false);
-        controller_for_save.apply_app_settings(&next_settings);
-        controller_for_save.show_status("Configurações salvas e aplicadas.");
+        if let Some(controller) = controller_for_save.clone() {
+            controller.apply_app_settings(&next_settings);
+            controller.show_status("Configurações salvas e aplicadas.");
+        }
         dialog_for_save.close();
     });
     cancel_button.connect_clicked(move |_| {

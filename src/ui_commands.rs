@@ -5,14 +5,11 @@ use gtk4::prelude::*;
 
 use crate::app::ViewerController;
 use crate::session::{toggle_bookmark_page, toggle_favorite_document};
-use crate::viewer_state::{DEFAULT_ZOOM, SplitViewMode};
+use crate::viewer_state::SplitViewMode;
 
 pub(crate) enum UiCommand {
     FocusSearch,
-    ToggleSidebar,
     ToggleFavoriteDocument,
-    ShowAbout,
-    OpenSettingsDialog,
     ToggleFullscreen,
     TogglePresentation,
     ToggleCurrentPageBookmark,
@@ -24,29 +21,14 @@ pub(crate) enum UiCommand {
     ZoomPreset(f64),
     FitWidth,
     FitPage,
-    CycleLayoutMode,
     CloseActiveDocument,
-    RestoreClosedTab,
     JumpToPage,
 }
 
-pub(crate) fn dispatch_ui_command(
-    controller: Rc<ViewerController>,
-    command: UiCommand,
-    sidebar: Option<&gtk4::Box>,
-) {
+pub(crate) fn dispatch_ui_command(controller: Rc<ViewerController>, command: UiCommand) {
     match command {
         UiCommand::FocusSearch => {
             controller.show_search();
-        }
-        UiCommand::ToggleSidebar => {
-            if let Some(sidebar) = sidebar {
-                sidebar.set_visible(!sidebar.is_visible());
-            } else {
-                controller
-                    .status
-                    .set_text("Painel lateral indisponível nesta visualização.");
-            }
         }
         UiCommand::ToggleFavoriteDocument => {
             let path = controller.state.borrow().path.clone();
@@ -66,14 +48,6 @@ pub(crate) fn dispatch_ui_command(
                     .status
                     .set_text("Abra um documento para favoritar.");
             }
-        }
-        UiCommand::ShowAbout => {
-            controller
-                .status
-                .set_text("gpdfview: visualizador PDF em Rust + GTK4 inspirado no qpdfview.");
-        }
-        UiCommand::OpenSettingsDialog => {
-            controller.show_settings_dialog();
         }
         UiCommand::ToggleFullscreen => {
             crate::navigation::toggle_fullscreen(&controller);
@@ -134,78 +108,29 @@ pub(crate) fn dispatch_ui_command(
         UiCommand::FitPage => {
             crate::navigation::fit_page(&controller);
         }
-        UiCommand::CycleLayoutMode => {
-            cycle_layout_mode(&controller);
-        }
         UiCommand::CloseActiveDocument => {
             close_active_document(&controller);
-        }
-        UiCommand::RestoreClosedTab => {
-            restore_closed_tab(&controller);
         }
         UiCommand::JumpToPage => {
             show_jump_to_page_dialog(Rc::clone(&controller));
         }
     }
-}
-
-fn cycle_layout_mode(controller: &ViewerController) {
-    let path = controller.state.borrow().path.clone();
-    if path.is_none() {
-        controller
-            .status
-            .set_text("Abra um documento para mudar o layout.");
-        return;
-    }
-    let next_mode = controller.state.borrow().layout_mode.next();
-    controller.set_layout_mode(next_mode);
+    // B33: commands that call navigation helpers directly (ZoomPreset,
+    // FitWidth, FitPage) used to skip the state notification, so the
+    // sidebar and the menu sensitivity lagged behind the view. Most
+    // commands already notify inside their own method; a second
+    // notification is harmless (the listeners are gated).
+    controller.notify_state_changed();
 }
 
 fn close_active_document(controller: &ViewerController) {
     if controller.state.borrow().path.is_none() {
         return;
     }
-    let mut state = controller.state.borrow_mut();
-    state.page_index = 0;
-    state.page_count = 0;
-    state.path = None;
-    state.scale = DEFAULT_ZOOM;
-    state.rotation = 0;
-    state.page_width_points = 0.0;
-    state.page_height_points = 0.0;
-    state.page_sizes.clear();
-    state.cache_fingerprint = None;
-    state.search_query.clear();
-    state.search_results.clear();
-    state.search_highlights.clear();
-    state.layout_mode = crate::viewer_state::LayoutMode::default();
-    state.split_mode = crate::viewer_state::SplitViewMode::Off;
-    drop(state);
-    *controller.surface.borrow_mut() = None;
-    // The render cache belongs to the closed document (B16).
-    controller.cache.borrow_mut().clear();
-    controller.page_metadata.borrow_mut().clear();
-    controller.sync_layout_toggle_label();
-    crate::rendering::update_canvas_size(controller);
-    controller.area.queue_draw();
-    controller.print_button.set_sensitive(false);
+    // B12: same clearing as closing the tab — no second implementation
+    // to drift away from it.
+    controller.clear_document_state();
     controller.status.set_text("Documento fechado.");
-}
-
-fn restore_closed_tab(controller: &ViewerController) {
-    let Some(tab_manager) = controller.tab_manager.upgrade() else {
-        controller
-            .status
-            .set_text("Gerenciador de abas indisponível.");
-        return;
-    };
-    let Some(path) = tab_manager.borrow().restore_last_closed_path() else {
-        controller
-            .status
-            .set_text("Não há aba fechada para restaurar.");
-        return;
-    };
-    controller.open_document(path);
 }
 
 fn show_jump_to_page_dialog(controller: Rc<ViewerController>) {

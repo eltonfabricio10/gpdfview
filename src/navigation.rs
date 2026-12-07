@@ -65,30 +65,21 @@ pub(crate) fn handle_key_action(controller: &ViewerController, action: KeyAction
 }
 
 pub(crate) fn toggle_fullscreen(controller: &ViewerController) {
-    if controller.window.is_fullscreen() {
-        controller.window.unfullscreen();
-        controller.header.set_visible(true);
-        controller.menu_bar.set_visible(true);
-        controller.toolbar_host.set_visible(true);
-        controller.status.set_visible(true);
-    } else {
-        controller.header.set_visible(false);
-        controller.window.fullscreen();
+    if controller.presentation_active.get() {
+        // F11 inside presentation exits the presentation and restores
+        // the fullscreen state it started from.
+        toggle_presentation_mode(controller);
+        return;
     }
-}
-
-pub(crate) fn toggle_presentation_mode(controller: &ViewerController) {
-    let entering = controller.toolbar_host.is_visible() || controller.status.is_visible();
-    controller.header.set_visible(!entering);
-    controller.menu_bar.set_visible(!entering);
-    controller.toolbar_host.set_visible(!entering);
-    controller
-        .search_host
-        .set_visible(!entering && controller.search_bar.is_visible());
-    controller.status.set_visible(!entering);
-    if entering {
-        controller.window.fullscreen();
-    } else {
+    // B26: entering fullscreen used to hide only the header — the menu
+    // bar, the toolbar and the status bar stayed on screen. Hide all
+    // chrome; leaving restores it (the search bar follows its own
+    // visibility). The state lives in `fullscreen_active`, not in
+    // `window.is_fullscreen()`: without a window manager the WM
+    // never confirms the state, so the toggle could not leave
+    // fullscreen at all.
+    if controller.fullscreen_active.get() {
+        controller.fullscreen_active.set(false);
         controller.window.unfullscreen();
         controller.header.set_visible(true);
         controller.menu_bar.set_visible(true);
@@ -97,7 +88,115 @@ pub(crate) fn toggle_presentation_mode(controller: &ViewerController) {
             .search_host
             .set_visible(controller.search_bar.is_visible());
         controller.status.set_visible(true);
+    } else {
+        controller.fullscreen_active.set(true);
+        controller.header.set_visible(false);
+        controller.menu_bar.set_visible(false);
+        controller.toolbar_host.set_visible(false);
+        controller.search_host.set_visible(false);
+        controller.status.set_visible(false);
+        controller.window.fullscreen();
     }
+}
+
+/// Fullscreen without a document open (B4): the window-level chrome
+/// is shared, so it can be toggled even with no tab. The flag is the
+/// same shared `fullscreen_active` the controllers carry (B26).
+pub(crate) fn toggle_fullscreen_no_document(
+    window: &libadwaita::ApplicationWindow,
+    header: &gtk4::HeaderBar,
+    menu_bar: &gtk4::Box,
+    toolbar_host: &gtk4::Box,
+    fullscreen_active: &std::cell::Cell<bool>,
+) {
+    if fullscreen_active.get() {
+        fullscreen_active.set(false);
+        window.unfullscreen();
+        header.set_visible(true);
+        menu_bar.set_visible(true);
+        toolbar_host.set_visible(true);
+    } else {
+        fullscreen_active.set(true);
+        header.set_visible(false);
+        menu_bar.set_visible(false);
+        toolbar_host.set_visible(false);
+        window.fullscreen();
+    }
+}
+
+pub(crate) fn toggle_presentation_mode(controller: &ViewerController) {
+    // M3: presentation is an explicit mode, not "fullscreen + hidden
+    // menus inferred from widget visibility". Entering remembers
+    // whether the window was already fullscreen; leaving restores
+    // exactly that state, so Esc after F11+F5 returns to fullscreen
+    // instead of dropping out of both.
+    if controller.presentation_active.get() {
+        controller.presentation_active.set(false);
+        let was_fullscreen = controller.presentation_was_fullscreen.get();
+        controller.header.set_visible(true);
+        controller.menu_bar.set_visible(true);
+        controller.toolbar_host.set_visible(true);
+        controller
+            .search_host
+            .set_visible(controller.search_bar.is_visible());
+        controller.status.set_visible(true);
+        // M3: restore the sidebars to their pre-presentation state
+        // and the tab bar to its tab-count state.
+        if let Some(sidebar) = controller.sidebar.borrow().as_ref() {
+            sidebar.set_visible(controller.presentation_sidebar_was_visible.get());
+        }
+        if let Some(auxiliary) = controller.auxiliary_sidebar.borrow().as_ref() {
+            auxiliary.set_visible(controller.presentation_aux_was_visible.get());
+        }
+        if let Some(manager) = controller.tab_manager.upgrade() {
+            manager.borrow().refresh_tab_visibility();
+        }
+        if !was_fullscreen {
+            controller.fullscreen_active.set(false);
+            controller.window.unfullscreen();
+        }
+        // When coming back to fullscreen, nothing more is needed:
+        // the window manager keeps the fullscreen state unless
+        // unfullscreen() is called, and it was not called here.
+        // (Under Xvfb without a window manager fullscreen() changes
+        // no geometry at all, so the geometry could not be verified
+        // here — it needs a real machine. The flag logic above was
+        // verified with logging: F11 sets the flag, F5 remembers it,
+        // Esc restores exactly that state.)
+        controller.area.queue_draw();
+        return;
+    }
+    controller.presentation_active.set(true);
+    controller
+        .presentation_was_fullscreen
+        .set(controller.fullscreen_active.get());
+    // Presentation is fullscreen too: record it, so F11/Esc inside
+    // it see the real state (B26).
+    controller.fullscreen_active.set(true);
+    controller.header.set_visible(false);
+    controller.menu_bar.set_visible(false);
+    controller.toolbar_host.set_visible(false);
+    controller.search_host.set_visible(false);
+    controller.status.set_visible(false);
+    // M3: a presentation hides the interface — sidebars and tab bar
+    // included. Remember whether each sidebar was visible so the
+    // exit restores it instead of forcing it on or off.
+    if let Some(sidebar) = controller.sidebar.borrow().as_ref() {
+        controller
+            .presentation_sidebar_was_visible
+            .set(sidebar.is_visible());
+        sidebar.set_visible(false);
+    }
+    if let Some(auxiliary) = controller.auxiliary_sidebar.borrow().as_ref() {
+        controller
+            .presentation_aux_was_visible
+            .set(auxiliary.is_visible());
+        auxiliary.set_visible(false);
+    }
+    if let Some(manager) = controller.tab_manager.upgrade() {
+        manager.borrow().set_tabs_visible(false);
+    }
+    controller.window.fullscreen();
     controller.area.queue_draw();
 }
 

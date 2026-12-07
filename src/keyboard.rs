@@ -136,21 +136,26 @@ pub(crate) fn resolve_key_action(key: &str, modifiers: u32) -> Option<KeyAction>
     }
 }
 
-fn action_setting_key(action: KeyAction) -> Option<&'static str> {
+fn action_setting_key(action: KeyAction) -> &'static str {
     match action {
-        KeyAction::OpenFile => Some("open_file"),
-        KeyAction::FocusSearch => Some("focus_search"),
-        KeyAction::ToggleFullscreen => Some("toggle_fullscreen"),
-        KeyAction::TogglePresentation => Some("toggle_presentation"),
-        KeyAction::NextPage => Some("next_page"),
-        KeyAction::PreviousPage => Some("previous_page"),
-        KeyAction::ZoomIn => Some("zoom_in"),
-        KeyAction::ZoomOut => Some("zoom_out"),
-        KeyAction::FitWidth => Some("fit_width"),
-        KeyAction::FitPage => Some("fit_page"),
-        KeyAction::RotateLeft => Some("rotate_left"),
-        KeyAction::RotateRight => Some("rotate_right"),
-        KeyAction::FirstPage | KeyAction::LastPage => None,
+        KeyAction::OpenFile => "open_file",
+        KeyAction::FocusSearch => "focus_search",
+        KeyAction::ToggleFullscreen => "toggle_fullscreen",
+        KeyAction::TogglePresentation => "toggle_presentation",
+        KeyAction::NextPage => "next_page",
+        KeyAction::PreviousPage => "previous_page",
+        KeyAction::ZoomIn => "zoom_in",
+        KeyAction::ZoomOut => "zoom_out",
+        KeyAction::FitWidth => "fit_width",
+        KeyAction::FitPage => "fit_page",
+        KeyAction::RotateLeft => "rotate_left",
+        KeyAction::RotateRight => "rotate_right",
+        // B54: Home/End were missing from the settings map, so a
+        // custom shortcut could never override them — and the
+        // "first_page"/"last_page" rows in the settings dialog wrote
+        // keys nothing read.
+        KeyAction::FirstPage => "first_page",
+        KeyAction::LastPage => "last_page",
     }
 }
 
@@ -172,6 +177,8 @@ pub(crate) fn resolve_key_action_with_settings(
         ("fit_page", KeyAction::FitPage),
         ("rotate_left", KeyAction::RotateLeft),
         ("rotate_right", KeyAction::RotateRight),
+        ("first_page", KeyAction::FirstPage),
+        ("last_page", KeyAction::LastPage),
     ];
 
     for (action_name, action) in custom_map {
@@ -185,9 +192,7 @@ pub(crate) fn resolve_key_action_with_settings(
     }
 
     let default_action = resolve_key_action(key, modifiers)?;
-    let Some(action_name) = action_setting_key(default_action) else {
-        return Some(default_action);
-    };
+    let action_name = action_setting_key(default_action);
     let defaults = default_shortcuts();
     if let (Some(default), Some(configured)) = (
         defaults.get(action_name),

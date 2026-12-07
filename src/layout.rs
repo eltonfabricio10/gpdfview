@@ -23,6 +23,12 @@ pub(crate) fn cairo_search_highlight_rects(
 }
 
 pub(crate) fn compute_fit_width_scale(page_width_points: f64, viewport_width: i32) -> f64 {
+    // B50: a zero or non-finite page width (corrupt page metadata)
+    // divided the viewport into infinity or NaN, which the zoom then
+    // clamped unpredictably. Fall back to 1.0.
+    if !page_width_points.is_finite() || page_width_points <= 0.0 {
+        return 1.0;
+    }
     let available_width = f64::from(viewport_width.max(1));
     (available_width / page_width_points).clamp(0.1, 4.0)
 }
@@ -33,6 +39,14 @@ pub(crate) fn compute_fit_page_scale(
     viewport_width: i32,
     viewport_height: i32,
 ) -> f64 {
+    // B50: same guard as `compute_fit_width_scale`.
+    if !page_width_points.is_finite()
+        || page_width_points <= 0.0
+        || !page_height_points.is_finite()
+        || page_height_points <= 0.0
+    {
+        return 1.0;
+    }
     let available_width = f64::from(viewport_width.max(1));
     let available_height = f64::from(viewport_height.max(1));
     let width_scale = available_width / page_width_points;
@@ -176,11 +190,33 @@ pub(crate) fn continuous_content_height(page_height_px: i32, page_count: i32) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        continuous_content_height, continuous_content_height_for_sizes,
-        continuous_page_at_offset, continuous_page_at_offset_for_sizes, continuous_page_top,
-        continuous_page_top_for_sizes, continuous_page_tops, rotated_size,
-        CONTINUOUS_TOP_MARGIN,
+        compute_fit_page_scale, compute_fit_width_scale, continuous_content_height,
+        continuous_content_height_for_sizes, continuous_page_at_offset,
+        continuous_page_at_offset_for_sizes, continuous_page_top, continuous_page_top_for_sizes,
+        continuous_page_tops, rotated_size, CONTINUOUS_TOP_MARGIN,
     };
+
+    #[test]
+    fn fit_scales_reject_invalid_page_dimensions() {
+        // B50: zero, negative and non-finite dimensions used to
+        // divide into infinity/NaN.
+        assert_eq!(compute_fit_width_scale(0.0, 800), 1.0);
+        assert_eq!(compute_fit_width_scale(-100.0, 800), 1.0);
+        assert_eq!(compute_fit_width_scale(f64::NAN, 800), 1.0);
+        assert_eq!(compute_fit_width_scale(f64::INFINITY, 800), 1.0);
+        assert_eq!(compute_fit_page_scale(612.0, 0.0, 800, 600), 1.0);
+        assert_eq!(compute_fit_page_scale(0.0, 792.0, 800, 600), 1.0);
+        assert_eq!(compute_fit_page_scale(f64::NAN, 792.0, 800, 600), 1.0);
+        assert_eq!(compute_fit_page_scale(612.0, f64::NAN, 800, 600), 1.0);
+    }
+
+    #[test]
+    fn fit_scales_stay_sane_for_valid_dimensions() {
+        let scale = compute_fit_width_scale(612.0, 800);
+        assert!((scale - 800.0 / 612.0).abs() < 1e-9);
+        let scale = compute_fit_page_scale(612.0, 792.0, 800, 600);
+        assert!((scale - (600.0f64 / 792.0).min(800.0 / 612.0)).abs() < 1e-9);
+    }
 
     #[test]
     fn continuous_page_uses_viewport_center_for_selection() {

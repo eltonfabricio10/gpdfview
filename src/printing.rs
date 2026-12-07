@@ -623,7 +623,7 @@ pub fn inspect_pdf(path: &Path) -> Result<PdfPrintInfo, String> {
 }
 
 fn open_pdf_document(path: &Path) -> Result<Document, String> {
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let file = gio::File::for_path(path);
     Document::from_file(&file.uri(), None).map_err(|error| {
         let message = error.to_string();
@@ -703,6 +703,12 @@ enum PrintCommand {
     Print(PrintJob),
     Stop,
 }
+
+/// Maximum print jobs waiting in the queue (B28): the queue was
+/// unbounded, so rapid "Imprimir" clicks could pile up jobs
+/// indefinitely. The 9th concurrent submit is refused with a clear
+/// message; the cap counts waiting jobs only, not the running one.
+pub const MAX_QUEUED_PRINT_JOBS: usize = 8;
 
 pub struct PrintService {
     requests: Sender<PrintCommand>,
@@ -877,7 +883,18 @@ impl PrintService {
             options,
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        self.queued.fetch_add(1, Ordering::Relaxed);
+        // B28: the queue was unbounded — rapid "Imprimir" clicks
+        // could pile up jobs indefinitely. Cap the waiting jobs; the
+        // fetch_add returns the previous count, so the check is exact
+        // even if two threads submit at once.
+        let queued = self.queued.fetch_add(1, Ordering::Relaxed);
+        if queued >= MAX_QUEUED_PRINT_JOBS {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
+            return Err(
+                "Há muitos trabalhos de impressão na fila. Aguarde um terminar antes de enviar outro."
+                    .to_string(),
+            );
+        }
         match self.requests.send(PrintCommand::Print(job)) {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -1151,7 +1168,7 @@ fn render_for_printing(
             return Err("Tempo limite da impressão excedido.".to_string());
         }
         let (first_width, first_height) = {
-            let _guard = crate::poppler_lock::lock()?;
+            let _guard = crate::poppler_lock::lock();
             let page = document
                 .page(chunk[0])
                 .ok_or_else(|| format!("Não foi possível carregar a página {}.", chunk[0] + 1))?;
@@ -1254,7 +1271,7 @@ fn draw_page_cell(
         return Err("Impressão cancelada pelo usuário.".to_string());
     }
     // O lock é adquirido por página e liberado em seguida.
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let page = document
         .page(page_index)
         .ok_or_else(|| format!("Não foi possível carregar a página {}.", page_index + 1))?;
@@ -1407,7 +1424,7 @@ pub fn render_print_preview(
     let first_sheet: Vec<i32> = pages.iter().take(per_sheet).copied().collect();
     let document = open_pdf_document(source)?;
     let (first_width, first_height) = {
-        let _guard = crate::poppler_lock::lock()?;
+        let _guard = crate::poppler_lock::lock();
         let page = document
             .page(first_sheet[0])
             .ok_or_else(|| "Não foi possível carregar a primeira página.".to_string())?;
@@ -1458,7 +1475,7 @@ mod tests {
         parse_lpstat_printers, parse_lpoptions_values, print_to_file_is_plain_copy,
         render_for_printing, render_print_preview, sheet_grid, Duplex, PageSet, PaperSize,
         PrintBackend, PrintColor, PrintOptions, PrintOrientation, PrintScale, PrintService,
-        SheetOrder, TemporaryPdf, DEFAULT_JOB_TIMEOUT, DEFAULT_LP_TIMEOUT,
+        SheetOrder, TemporaryPdf, DEFAULT_JOB_TIMEOUT, DEFAULT_LP_TIMEOUT, MAX_QUEUED_PRINT_JOBS,
     };
     use crate::poppler_lock;
     use cairo::{Context, PdfSurface};
@@ -1567,7 +1584,7 @@ mod tests {
 
     fn open_rendered(path: &Path) -> (Document, std::sync::MutexGuard<'static, ()>) {
         let file = gio::File::for_path(path);
-        let guard = poppler_lock::lock().expect("lock Poppler in test");
+        let guard = poppler_lock::lock();
         let document = Document::from_file(&file.uri(), None).expect("open rendered PDF");
         (document, guard)
     }
@@ -2127,6 +2144,40 @@ mod tests {
             3,
             "expected three lp calls: {log}"
         );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn print_queue_refuses_jobs_past_the_cap() {
+        let directory = temp_work_dir("queue-cap");
+        let (backend, _lp) = mock_backend(&directory, "lp", "sleep 30");
+        let service = PrintService::with_backend_and_timeouts(
+            backend,
+            Duration::from_secs(10),
+            DEFAULT_JOB_TIMEOUT,
+        )
+        .expect("start print service");
+        let fixture = PathBuf::from("tests/fixtures/small.pdf");
+        // The first job is picked up by the worker right away; give
+        // it a moment so the queue below counts waiting jobs only.
+        service
+            .submit_with_options(fixture.clone(), PrintOptions::default())
+            .expect("submit first print job");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(service.queued_jobs(), 0);
+        let mut refused = 0;
+        for _ in 0..MAX_QUEUED_PRINT_JOBS + 2 {
+            match service.submit_with_options(fixture.clone(), PrintOptions::default()) {
+                Ok(()) => {}
+                Err(error) => {
+                    refused += 1;
+                    assert!(error.contains("muitos trabalhos"), "unexpected error: {error}");
+                }
+            }
+        }
+        // B28: 8 waiting jobs fit; the 9th and 10th are refused.
+        assert_eq!(refused, 2);
+        assert_eq!(service.queued_jobs(), MAX_QUEUED_PRINT_JOBS);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

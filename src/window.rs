@@ -1,12 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::Duration;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk4 as gtk;
-use gtk4::glib::ControlFlow;
 use gtk4::cairo::ImageSurface;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -45,6 +43,14 @@ pub(crate) struct DocumentControllerParams<'a> {
     pub search_host: gtk::Box,
     pub menu_bar: gtk::Box,
     pub header: gtk::HeaderBar,
+    /// Shared fullscreen flag (B26): one Rc for the whole window.
+    pub fullscreen_active: Rc<Cell<bool>>,
+    /// The window's sidebars (M3): presentation hides them.
+    pub sidebar: Rc<RefCell<Option<gtk::Box>>>,
+    pub auxiliary_sidebar: Rc<RefCell<Option<gtk::Box>>>, 
+    /// Whether each sidebar was visible before presentation (M3).
+    pub presentation_sidebar_was_visible: Rc<Cell<bool>>,
+    pub presentation_aux_was_visible: Rc<Cell<bool>>,
 }
 
 fn create_menu_button(label: &str) -> (gtk::MenuButton, gtk::Box) {
@@ -174,14 +180,20 @@ fn menu_shortcut_label(item: &gtk::Button) -> Option<gtk::Label> {
         .ok()
 }
 
+/// Toggles the thumbnail sidebar. Window-level: it needs no document,
+/// so it bypasses `dispatch_ui_command` (B4).
+fn toggle_sidebar_visibility(sidebar: &gtk::Box) {
+    sidebar.set_visible(!sidebar.is_visible());
+}
+
+/// The controller of the currently active tab, or `None` when no tab
+/// is open (B4). Callers do nothing when there is no active tab —
+/// falling back to the first controller ever created acted on the
+/// wrong (possibly detached) document.
 fn active_controller(
     tab_manager: &Rc<RefCell<DocumentTabManager>>,
-    fallback: &Rc<ViewerController>,
-) -> Rc<ViewerController> {
-    tab_manager
-        .borrow()
-        .active_controller()
-        .unwrap_or_else(|| fallback.clone())
+) -> Option<Rc<ViewerController>> {
+    tab_manager.borrow().active_controller()
 }
 
 const SIDEBAR_DEFAULT_WIDTH: i32 = 220;
@@ -280,6 +292,18 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
 
     let tab_manager = Rc::new(RefCell::new(DocumentTabManager::new(notebook.clone())));
 
+    // B26: one shared fullscreen flag for the whole window — every
+    // tab's controller carries the same Rc.
+    let fullscreen_active = Rc::new(Cell::new(false));
+    // M3: presentation hides the sidebars. They are built after the
+    // first controller, so the handles start empty and build_ui fills
+    // them in right after build_sidebar.
+    let sidebar_handle: Rc<RefCell<Option<gtk::Box>>> = Rc::new(RefCell::new(None));
+    let auxiliary_sidebar_handle: Rc<RefCell<Option<gtk::Box>>> =
+        Rc::new(RefCell::new(None));
+    let presentation_sidebar_was_visible = Rc::new(Cell::new(false));
+    let presentation_aux_was_visible = Rc::new(Cell::new(false));
+
     let initial = create_document_controller(DocumentControllerParams {
         app: app.clone(),
         window: &window,
@@ -293,19 +317,23 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         search_host: search_host.clone(),
         menu_bar: menu_bar.clone(),
         header: header.clone(),
+        fullscreen_active: fullscreen_active.clone(),
+        sidebar: sidebar_handle.clone(),
+        auxiliary_sidebar: auxiliary_sidebar_handle.clone(),
+        presentation_sidebar_was_visible: presentation_sidebar_was_visible.clone(),
+        presentation_aux_was_visible: presentation_aux_was_visible.clone(),
     });
     toolbar_host.append(&initial.toolbar);
     search_host.append(&initial.search_bar);
     {
         let print_manager = tab_manager.clone();
-        let fallback = initial.clone();
         let printer = printer.clone();
         print_button.connect_clicked(move |_| {
             // Enquanto houver impressão em andamento, o botão cancela.
             if printer.has_active_job() {
-                active_controller(&print_manager, &fallback).cancel_print();
+                if let Some(controller) = active_controller(&print_manager) { controller.cancel_print(); }
             } else {
-                active_controller(&print_manager, &fallback).submit_print();
+                if let Some(controller) = active_controller(&print_manager) { controller.submit_print(); }
             }
         });
     }
@@ -347,6 +375,8 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     });
     sidebar.set_visible(true);
     auxiliary_sidebar.set_visible(false);
+    *sidebar_handle.borrow_mut() = Some(sidebar.clone());
+    *auxiliary_sidebar_handle.borrow_mut() = Some(auxiliary_sidebar.clone());
 
     let document_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     document_paned.set_start_child(Some(&notebook));
@@ -411,24 +441,29 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     shell.append(&toolbar_host);
     shell.append(&content_paned);
     shell.append(&search_host);
-    let open_controller = initial.clone();
     let open_window = window.clone();
     let open_tab_manager = tab_manager.clone();
     let open_app = app.clone();
     let sidebar_toggle = sidebar.clone();
-    let sidebar_command_controller = initial.clone();
     sidebar_button.connect_clicked(move |_| {
-        dispatch_ui_command(
-            sidebar_command_controller.clone(),
-            UiCommand::ToggleSidebar,
-            Some(&sidebar_toggle),
-        );
+        toggle_sidebar_visibility(&sidebar_toggle);
     });
 
-    let menu_open_controller = open_controller.clone();
     let menu_open_tab_manager = open_tab_manager.clone();
     let menu_open_app = open_app.clone();
     let menu_open_window = open_window.clone();
+    let menu_open_fullscreen_active = fullscreen_active.clone();
+    let menu_open_sidebar_handle = sidebar_handle.clone();
+    let menu_open_auxiliary_sidebar_handle = auxiliary_sidebar_handle.clone();
+    let menu_open_presentation_sidebar_was_visible =
+        presentation_sidebar_was_visible.clone();
+    let menu_open_presentation_aux_was_visible = presentation_aux_was_visible.clone();
+    let menu_open_title = title.clone();
+    let menu_open_print_button = print_button.clone();
+    let menu_open_toolbar_host = toolbar_host.clone();
+    let menu_open_search_host = search_host.clone();
+    let menu_open_menu_bar = menu_bar.clone();
+    let menu_open_header = header.clone();
     let menu_last_directory = last_directory.clone();
     let menu_shortcuts = load_app_settings().shortcuts;
     let file_open_item = append_menu_item_with_shortcut(
@@ -441,166 +476,157 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
                     app: menu_open_app.clone(),
                     window: menu_open_window.clone(),
                     tab_manager: menu_open_tab_manager.clone(),
-                    title_label: menu_open_controller.title.clone(),
-                    print_button: menu_open_controller.print_button.clone(),
-                    toolbar_host: menu_open_controller.toolbar_host.clone(),
-                    search_host: menu_open_controller.search_host.clone(),
-                    menu_bar: menu_open_controller.menu_bar.clone(),
-                    header: menu_open_controller.header.clone(),
+                    title_label: menu_open_title.clone(),
+                    print_button: menu_open_print_button.clone(),
+                    toolbar_host: menu_open_toolbar_host.clone(),
+                    search_host: menu_open_search_host.clone(),
+                    menu_bar: menu_open_menu_bar.clone(),
+                    header: menu_open_header.clone(),
+                    fullscreen_active: menu_open_fullscreen_active.clone(),
+                    sidebar: menu_open_sidebar_handle.clone(),
+                    auxiliary_sidebar: menu_open_auxiliary_sidebar_handle.clone(),
+                    presentation_sidebar_was_visible:
+                        menu_open_presentation_sidebar_was_visible.clone(),
+                    presentation_aux_was_visible: menu_open_presentation_aux_was_visible.clone(),
                 },
-                menu_open_controller.clone(),
+                active_controller(&menu_open_tab_manager),
                 menu_last_directory.clone(),
             );
         },
     );
     let menu_print_manager = tab_manager.clone();
-    let menu_print_fallback = initial.clone();
     let file_print_item = append_menu_item(&file_menu_box, "Imprimir", move || {
-        active_controller(&menu_print_manager, &menu_print_fallback).submit_print();
+        if let Some(controller) = active_controller(&menu_print_manager) { controller.submit_print(); }
     });
     let menu_cancel_manager = tab_manager.clone();
-    let menu_cancel_fallback = initial.clone();
     let _file_cancel_item = append_menu_item(&file_menu_box, "Cancelar impressão", move || {
-        active_controller(&menu_cancel_manager, &menu_cancel_fallback).cancel_print();
+        if let Some(controller) = active_controller(&menu_cancel_manager) { controller.cancel_print(); }
     });
     let menu_props_manager = tab_manager.clone();
-    let menu_props_fallback = initial.clone();
     let file_properties_item = append_menu_item_with_icon(
         &file_menu_box,
         "document-properties-symbolic",
         "Propriedades",
         move || {
-            dispatch_ui_command(
-                active_controller(&menu_props_manager, &menu_props_fallback),
-                UiCommand::ShowDocumentProperties,
-                None,
-            );
+            if let Some(controller) = active_controller(&menu_props_manager) {
+                dispatch_ui_command(controller, UiCommand::ShowDocumentProperties);
+            }
         },
     );
     append_menu_separator(&file_menu_box);
     let file_close_manager = tab_manager.clone();
-    let file_close_fallback = initial.clone();
     let file_close_item = append_menu_item_with_icon(
         &file_menu_box,
         "window-close-symbolic",
         "Fechar documento",
         move || {
-            dispatch_ui_command(
-                active_controller(&file_close_manager, &file_close_fallback),
-                UiCommand::CloseActiveDocument,
-                None,
-            );
+            if let Some(controller) = active_controller(&file_close_manager) {
+                dispatch_ui_command(controller, UiCommand::CloseActiveDocument);
+            }
         },
     );
 
     let menu_search_manager = tab_manager.clone();
-    let menu_search_fallback = initial.clone();
     let edit_focus_item = append_menu_item_with_shortcut(
         &edit_menu_box,
         "Focar busca",
         menu_shortcuts.get("focus_search").map(String::as_str),
         move || {
-            dispatch_ui_command(
-                active_controller(&menu_search_manager, &menu_search_fallback),
-                UiCommand::FocusSearch,
-                None,
-            );
+            if let Some(controller) = active_controller(&menu_search_manager) {
+                dispatch_ui_command(controller, UiCommand::FocusSearch);
+            }
         },
     );
     let edit_next_manager = tab_manager.clone();
-    let edit_next_fallback = initial.clone();
     let edit_next_match_item = append_menu_item(&edit_menu_box, "Próximo resultado", move || {
-        active_controller(&edit_next_manager, &edit_next_fallback).search_next_match();
+        if let Some(controller) = active_controller(&edit_next_manager) { controller.search_next_match(); }
     });
     let edit_prev_manager = tab_manager.clone();
-    let edit_prev_fallback = initial.clone();
     let edit_prev_match_item = append_menu_item(&edit_menu_box, "Resultado anterior", move || {
-        active_controller(&edit_prev_manager, &edit_prev_fallback).search_previous_match();
+        if let Some(controller) = active_controller(&edit_prev_manager) { controller.search_previous_match(); }
     });
     let first_page_manager = tab_manager.clone();
-    let first_page_fallback = initial.clone();
     let first_page_item = append_menu_item_with_shortcut(
         &edit_menu_box,
         "Primeira página",
         Some("Home"),
         move || {
-            active_controller(&first_page_manager, &first_page_fallback)
-                .handle_key_action(KeyAction::FirstPage);
+            if let Some(controller) = active_controller(&first_page_manager) {
+                controller.handle_key_action(KeyAction::FirstPage);
+            }
         },
     );
     let last_page_manager = tab_manager.clone();
-    let last_page_fallback = initial.clone();
     let last_page_item =
         append_menu_item_with_shortcut(&edit_menu_box, "Última página", Some("End"), move || {
-            active_controller(&last_page_manager, &last_page_fallback)
-                .handle_key_action(KeyAction::LastPage);
+            if let Some(controller) = active_controller(&last_page_manager) {
+                controller.handle_key_action(KeyAction::LastPage);
+            }
         });
     first_page_item.set_sensitive(false);
     last_page_item.set_sensitive(false);
     edit_next_match_item.set_sensitive(false);
     edit_prev_match_item.set_sensitive(false);
     let history_back_manager = tab_manager.clone();
-    let history_back_fallback = initial.clone();
     let history_back_item = append_menu_item(&edit_menu_box, "Voltar para página", move || {
-        active_controller(&history_back_manager, &history_back_fallback).go_page_back();
+        if let Some(controller) = active_controller(&history_back_manager) { controller.go_page_back(); }
     });
     let history_forward_manager = tab_manager.clone();
-    let history_forward_fallback = initial.clone();
     let history_forward_item =
         append_menu_item(&edit_menu_box, "Avançar para página", move || {
-            active_controller(&history_forward_manager, &history_forward_fallback)
-                .go_page_forward();
+            if let Some(controller) = active_controller(&history_forward_manager) {
+                controller.go_page_forward();
+            }
         });
     history_back_item.set_sensitive(false);
     history_forward_item.set_sensitive(false);
 
     append_menu_separator(&edit_menu_box);
     let jump_page_manager = tab_manager.clone();
-    let jump_page_fallback = initial.clone();
     let jump_page_item = append_menu_item_with_icon(
         &edit_menu_box,
         "go-jump-symbolic",
         "Pular para página...",
         move || {
-            dispatch_ui_command(
-                active_controller(&jump_page_manager, &jump_page_fallback),
-                UiCommand::JumpToPage,
-                None,
-            );
+            if let Some(controller) = active_controller(&jump_page_manager) {
+                dispatch_ui_command(controller, UiCommand::JumpToPage);
+            }
         },
     );
 
     let menu_sidebar = sidebar.clone();
-    let menu_sidebar_controller = initial.clone();
     let view_sidebar_item =
         append_menu_item(&view_menu_box, "Alternar painel lateral", move || {
-            dispatch_ui_command(
-                menu_sidebar_controller.clone(),
-                UiCommand::ToggleSidebar,
-                Some(&menu_sidebar),
-            );
+            toggle_sidebar_visibility(&menu_sidebar);
         });
     let auxiliary_sidebar = auxiliary_sidebar.clone();
+    let auxiliary_paned = document_paned.clone();
     let view_auxiliary_sidebar_item =
         append_menu_item(&view_menu_box, "Alternar painel auxiliar", move || {
-            auxiliary_sidebar.set_visible(!auxiliary_sidebar.is_visible());
+            let visible = !auxiliary_sidebar.is_visible();
+            auxiliary_sidebar.set_visible(visible);
+            if visible {
+                // The divider sits at a fixed 820 px, which squeezes
+                // the 180 px panel off-screen on narrow windows: give
+                // the panel room by moving the divider left.
+                let width = auxiliary_paned.allocated_width();
+                if width > 220 {
+                    auxiliary_paned.set_position(width - 200);
+                }
+            }
         });
     let view_fullscreen_manager = tab_manager.clone();
-    let view_fullscreen_fallback = initial.clone();
     let view_fullscreen_item = append_menu_item_with_shortcut(
         &view_menu_box,
         "Tela cheia",
         menu_shortcuts.get("toggle_fullscreen").map(String::as_str),
         move || {
-            dispatch_ui_command(
-                active_controller(&view_fullscreen_manager, &view_fullscreen_fallback),
-                UiCommand::ToggleFullscreen,
-                None,
-            );
+            if let Some(controller) = active_controller(&view_fullscreen_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleFullscreen);
+            }
         },
     );
     let view_presentation_manager = tab_manager.clone();
-    let view_presentation_fallback = initial.clone();
     let view_presentation_item = append_menu_item_with_shortcut(
         &view_menu_box,
         "Modo de apresentação",
@@ -608,46 +634,41 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             .get("toggle_presentation")
             .map(String::as_str),
         move || {
-            dispatch_ui_command(
-                active_controller(&view_presentation_manager, &view_presentation_fallback),
-                UiCommand::TogglePresentation,
-                None,
-            );
+            if let Some(controller) = active_controller(&view_presentation_manager) {
+                dispatch_ui_command(controller, UiCommand::TogglePresentation);
+            }
         },
     );
     append_menu_separator(&view_menu_box);
     let (layout_button, layout_menu_box) = create_submenu_button("Layout");
     view_menu_box.append(&layout_button);
     let layout_single_manager = tab_manager.clone();
-    let layout_single_fallback = initial.clone();
     append_menu_item_with_icon(
         &layout_menu_box,
         "view-page-continuous-symbolic",
         "Página única",
         move || {
-            let controller = active_controller(&layout_single_manager, &layout_single_fallback);
+            let Some(controller) = active_controller(&layout_single_manager) else { return; };
             controller.set_layout_mode(crate::viewer_state::LayoutMode::SinglePage);
         },
     );
     let layout_cont_manager = tab_manager.clone();
-    let layout_cont_fallback = initial.clone();
     append_menu_item_with_icon(
         &layout_menu_box,
         "view-pages-symbolic",
         "Contínuo",
         move || {
-            let controller = active_controller(&layout_cont_manager, &layout_cont_fallback);
+            let Some(controller) = active_controller(&layout_cont_manager) else { return; };
             controller.set_layout_mode(crate::viewer_state::LayoutMode::Continuous);
         },
     );
     let layout_two_manager = tab_manager.clone();
-    let layout_two_fallback = initial.clone();
     append_menu_item_with_icon(
         &layout_menu_box,
         "view-dual-symbolic",
         "Duas páginas",
         move || {
-            let controller = active_controller(&layout_two_manager, &layout_two_fallback);
+            let Some(controller) = active_controller(&layout_two_manager) else { return; };
             controller.set_layout_mode(crate::viewer_state::LayoutMode::TwoPage);
         },
     );
@@ -665,90 +686,66 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     ];
     for (scale, label) in zoom_presets {
         let manager = tab_manager.clone();
-        let fallback = initial.clone();
         append_menu_item_with_icon(
             &zoom_menu_box,
             "zoom-in-symbolic",
             label,
             move || {
-                dispatch_ui_command(
-                    active_controller(&manager, &fallback),
-                    UiCommand::ZoomPreset(scale),
-                    None,
-                );
+                if let Some(controller) = active_controller(&manager) {
+                    dispatch_ui_command(controller, UiCommand::ZoomPreset(scale));
+                }
             },
         );
     }
     append_menu_separator(&zoom_menu_box);
     let fit_w_manager = tab_manager.clone();
-    let fit_w_fallback = initial.clone();
     append_menu_item_with_icon(
         &zoom_menu_box,
         "zoom-fit-best-symbolic",
         "Ajustar à largura",
         move || {
-            dispatch_ui_command(
-                active_controller(&fit_w_manager, &fit_w_fallback),
-                UiCommand::FitWidth,
-                None,
-            );
+            if let Some(controller) = active_controller(&fit_w_manager) {
+                dispatch_ui_command(controller, UiCommand::FitWidth);
+            }
         },
     );
     let fit_p_manager = tab_manager.clone();
-    let fit_p_fallback = initial.clone();
     append_menu_item_with_icon(
         &zoom_menu_box,
         "zoom-fit-best-symbolic",
         "Ajustar à página",
         move || {
-            dispatch_ui_command(
-                active_controller(&fit_p_manager, &fit_p_fallback),
-                UiCommand::FitPage,
-                None,
-            );
+            if let Some(controller) = active_controller(&fit_p_manager) {
+                dispatch_ui_command(controller, UiCommand::FitPage);
+            }
         },
     );
     let view_split_horizontal_manager = tab_manager.clone();
-    let view_split_horizontal_fallback = initial.clone();
     let view_split_horizontal_item =
         append_menu_item(&view_menu_box, "Dividir horizontalmente", move || {
-            dispatch_ui_command(
-                active_controller(
-                    &view_split_horizontal_manager,
-                    &view_split_horizontal_fallback,
-                ),
-                UiCommand::ToggleSplitViewHorizontal,
-                None,
-            );
+            if let Some(controller) = active_controller(&view_split_horizontal_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleSplitViewHorizontal);
+            }
         });
     let view_split_vertical_manager = tab_manager.clone();
-    let view_split_vertical_fallback = initial.clone();
     let view_split_vertical_item =
         append_menu_item(&view_menu_box, "Dividir verticalmente", move || {
-            dispatch_ui_command(
-                active_controller(&view_split_vertical_manager, &view_split_vertical_fallback),
-                UiCommand::ToggleSplitViewVertical,
-                None,
-            );
+            if let Some(controller) = active_controller(&view_split_vertical_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleSplitViewVertical);
+            }
         });
     let view_close_split_manager = tab_manager.clone();
-    let view_close_split_fallback = initial.clone();
     let view_close_split_item = append_menu_item(&view_menu_box, "Fechar divisão", move || {
-        dispatch_ui_command(
-            active_controller(&view_close_split_manager, &view_close_split_fallback),
-            UiCommand::CloseSplitView,
-            None,
-        );
+        if let Some(controller) = active_controller(&view_close_split_manager) {
+            dispatch_ui_command(controller, UiCommand::CloseSplitView);
+        }
     });
     let view_sync_split_manager = tab_manager.clone();
-    let view_sync_split_fallback = initial.clone();
     let view_sync_split_item =
         append_menu_item(&view_menu_box, "Sincronizar painéis", move || {
-            dispatch_ui_command(
-                active_controller(&view_sync_split_manager, &view_sync_split_fallback),
-                UiCommand::ToggleSplitSync,
-                None,
-            );
+            if let Some(controller) = active_controller(&view_sync_split_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleSplitSync);
+            }
         });
 
     let previous_tab_manager = tab_manager.clone();
@@ -764,88 +761,108 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
         let _ = close_tab_manager.borrow().close_current_tab();
     });
 
-    let restore_tab_controller = initial.clone();
+    // B4: the restore opens a NEW tab, and the status goes to the new
+    // tab's controller (or the active one on error) — never to the
+    // first controller ever created, whose tab may be closed.
     let restore_tab_manager = tab_manager.clone();
     let restore_tab_app = app.clone();
     let restore_tab_window = window.clone();
     let restore_tab_title = title.clone();
     let restore_tab_button = print_button.clone();
+    let restore_toolbar_host = toolbar_host.clone();
+    let restore_fullscreen_active = fullscreen_active.clone();
+    let restore_sidebar_handle = sidebar_handle.clone();
+    let restore_auxiliary_sidebar_handle = auxiliary_sidebar_handle.clone();
+    let restore_presentation_sidebar_was_visible =
+        presentation_sidebar_was_visible.clone();
+    let restore_presentation_aux_was_visible = presentation_aux_was_visible.clone();
+    let restore_search_host = search_host.clone();
+    let restore_menu_bar = menu_bar.clone();
+    let restore_header = header.clone();
     let restore_tab_item = append_menu_item(&tabs_menu_box, "Restaurar última aba", move || {
         let path = { restore_tab_manager.borrow().restore_last_closed_path() };
-        if let Some(path) = path {
-            match open_document_in_new_tab(
-                &OpenDocumentContext {
-                    app: restore_tab_app.clone(),
-                    window: restore_tab_window.clone(),
-                    tab_manager: restore_tab_manager.clone(),
-                    title_label: restore_tab_title.clone(),
-                    print_button: restore_tab_button.clone(),
-                    toolbar_host: restore_tab_controller.toolbar_host.clone(),
-                    search_host: restore_tab_controller.search_host.clone(),
-                    menu_bar: restore_tab_controller.menu_bar.clone(),
-                    header: restore_tab_controller.header.clone(),
-                },
-                path,
-            ) {
-                Ok(_) => restore_tab_controller
+        let Some(path) = path else {
+            if let Some(controller) = active_controller(&restore_tab_manager) {
+                controller
                     .status
-                    .set_text("Última aba fechada restaurada."),
-                Err(error) => restore_tab_controller
-                    .status
-                    .set_text(&format!("Não foi possível restaurar a aba: {error}")),
+                    .set_text("Não há aba fechada para restaurar.");
             }
-        } else {
-            restore_tab_controller
+            return;
+        };
+        match open_document_in_new_tab(
+            &OpenDocumentContext {
+                app: restore_tab_app.clone(),
+                window: restore_tab_window.clone(),
+                tab_manager: restore_tab_manager.clone(),
+                title_label: restore_tab_title.clone(),
+                print_button: restore_tab_button.clone(),
+                toolbar_host: restore_toolbar_host.clone(),
+                search_host: restore_search_host.clone(),
+                menu_bar: restore_menu_bar.clone(),
+                header: restore_header.clone(),
+                fullscreen_active: restore_fullscreen_active.clone(),
+                    sidebar: restore_sidebar_handle.clone(),
+                    auxiliary_sidebar: restore_auxiliary_sidebar_handle.clone(),
+                    presentation_sidebar_was_visible:
+                        restore_presentation_sidebar_was_visible.clone(),
+                    presentation_aux_was_visible: restore_presentation_aux_was_visible.clone(),
+            },
+            path,
+        ) {
+            Ok(new_controller) => new_controller
                 .status
-                .set_text("Não há aba fechada para restaurar.");
+                .set_text("Última aba fechada restaurada."),
+            Err(error) => {
+                if let Some(controller) = active_controller(&restore_tab_manager) {
+                    controller.status.set_text(&format!(
+                        "Não foi possível restaurar a aba: {error}"
+                    ));
+                } else {
+                    eprintln!("Não foi possível restaurar a aba: {error}");
+                }
+            }
         }
     });
     restore_tab_item.set_sensitive(tab_manager.borrow().has_restorable_closed_path());
 
     let menu_favorite_manager = tab_manager.clone();
-    let menu_favorite_fallback = initial.clone();
     let bookmarks_toggle_item = append_menu_item(
         &bookmarks_menu_box,
         "Alternar favorito do documento",
         move || {
-            dispatch_ui_command(
-                active_controller(&menu_favorite_manager, &menu_favorite_fallback),
-                UiCommand::ToggleFavoriteDocument,
-                None,
-            );
+            if let Some(controller) = active_controller(&menu_favorite_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleFavoriteDocument);
+            }
         },
     );
     let menu_page_bookmark_manager = tab_manager.clone();
-    let menu_page_bookmark_fallback = initial.clone();
     let page_bookmark_toggle_item = append_menu_item(
         &bookmarks_menu_box,
         "Alternar marcador da página",
         move || {
-            dispatch_ui_command(
-                active_controller(&menu_page_bookmark_manager, &menu_page_bookmark_fallback),
-                UiCommand::ToggleCurrentPageBookmark,
-                None,
-            );
+            if let Some(controller) = active_controller(&menu_page_bookmark_manager) {
+                dispatch_ui_command(controller, UiCommand::ToggleCurrentPageBookmark);
+            }
         },
     );
 
     let menu_settings_manager = tab_manager.clone();
-    let menu_settings_fallback = initial.clone();
+    let settings_window = window.clone();
     let help_settings_item = append_menu_item(&help_menu_box, "Configurações", move || {
-        dispatch_ui_command(
-            active_controller(&menu_settings_manager, &menu_settings_fallback),
-            UiCommand::OpenSettingsDialog,
-            None,
+        // B4: settings need no document — open with the active
+        // controller when there is one, without one otherwise.
+        let settings = load_app_settings();
+        let dialog = crate::dialogs::build_settings_dialog(
+            &settings_window,
+            settings,
+            // The dialog takes an owned controller struct, not the Rc.
+            active_controller(&menu_settings_manager).map(|controller| (*controller).clone()),
         );
+        dialog.present();
     });
-    let menu_about_manager = tab_manager.clone();
-    let menu_about_fallback = initial.clone();
+    let about_window = window.clone();
     let help_about_item = append_menu_item(&help_menu_box, "Sobre", move || {
-        dispatch_ui_command(
-            active_controller(&menu_about_manager, &menu_about_fallback),
-            UiCommand::ShowAbout,
-            None,
-        );
+        crate::dialogs::show_about_dialog(&about_window);
     });
 
     let mut shortcut_label_map = HashMap::new();
@@ -861,7 +878,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     }
     let shortcut_labels = Rc::new(RefCell::new(shortcut_label_map));
     let observed_shortcut_controllers =
-        Rc::new(RefCell::new(std::collections::HashSet::<usize>::new()));
+        Rc::new(RefCell::new(std::collections::HashSet::<u64>::new()));
 
     // Keep references alive and update sensitivity based on document availability.
     let _always_enabled_items = [
@@ -894,7 +911,7 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let active_toolbar_host = toolbar_host.clone();
     let active_search_host = search_host.clone();
     let observed_history_controllers =
-        Rc::new(RefCell::new(std::collections::HashSet::<usize>::new()));
+        Rc::new(RefCell::new(std::collections::HashSet::<u64>::new()));
     let weak_history_back = history_back_item.downgrade();
     let weak_history_forward = history_forward_item.downgrade();
     let weak_edit_next_match = edit_next_match_item.downgrade();
@@ -903,6 +920,10 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
     let weak_last_page = last_page_item.downgrade();
     let weak_restore_tab = restore_tab_item.downgrade();
     let weak_restore_manager = Rc::downgrade(&tab_manager);
+    // B43: clones for the closed-tabs subscription below — the
+    // originals move into the active-controller subscription.
+    let weak_restore_tab_closed = weak_restore_tab.clone();
+    let weak_restore_manager_closed = weak_restore_manager.clone();
     let menu_shortcut_labels = shortcut_labels.clone();
     tab_manager
         .borrow()
@@ -925,7 +946,10 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             for item in _doc_sensitive_refs.iter() {
                 item.set_sensitive(has_document);
             }
-            let controller_id = Rc::as_ptr(&controller.state) as usize;
+            // B30: stable controller id — the old code keyed the
+            // "observed" sets by the address of `controller.state`,
+            // which a reused allocation could collide with.
+            let controller_id = controller.id;
             if observed_shortcut_controllers
                 .borrow_mut()
                 .insert(controller_id)
@@ -952,11 +976,20 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
                 let last_item = weak_last_page.clone();
                 let next_match_item = weak_edit_next_match.clone();
                 let prev_match_item = weak_edit_prev_match.clone();
+                // B42: the document-dependent menu items (print,
+                // presentation, split, bookmarks...) used to update
+                // only on tab switches, so they stayed disabled after
+                // the first document opened.
+                let doc_sensitive_items = _doc_sensitive_refs.clone();
                 controller.subscribe_state_changes(move || {
                     let Some(state) = state.upgrade() else {
                         return;
                     };
                     let state = state.borrow();
+                    let has_document = state.path.is_some();
+                    for item in doc_sensitive_items.iter() {
+                        item.set_sensitive(has_document);
+                    }
                     if let Some(item) = back_item.upgrade() {
                         item.set_sensitive(!state.page_history.is_empty());
                     }
@@ -1003,38 +1036,80 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
             }
         });
 
+    // B43: the "Restaurar última aba" item also updates when a tab
+    // closes — not only when the active tab changes.
+    tab_manager
+        .borrow()
+        .subscribe_closed_tabs_changed(move || {
+            if let (Some(item), Some(manager)) = (
+                weak_restore_tab_closed.upgrade(),
+                weak_restore_manager_closed.upgrade(),
+            ) {
+                item.set_sensitive(manager.borrow().has_restorable_closed_path());
+            }
+        });
+
     let fullscreen_manager = tab_manager.clone();
-    let fullscreen_fallback = initial.clone();
+    let fullscreen_window = window.clone();
+    let fullscreen_header = header.clone();
+    let fullscreen_menu_bar = menu_bar.clone();
+    let fullscreen_toolbar_host = toolbar_host.clone();
+    let fullscreen_active_no_doc = fullscreen_active.clone();
     fullscreen_button.connect_clicked(move |_| {
-        dispatch_ui_command(
-            active_controller(&fullscreen_manager, &fullscreen_fallback),
-            UiCommand::ToggleFullscreen,
-            None,
-        );
+        if let Some(controller) = active_controller(&fullscreen_manager) {
+            dispatch_ui_command(controller, UiCommand::ToggleFullscreen);
+        } else {
+            // B4: fullscreen is window-level and works with no tab.
+            crate::navigation::toggle_fullscreen_no_document(
+                &fullscreen_window,
+                &fullscreen_header,
+                &fullscreen_menu_bar,
+                &fullscreen_toolbar_host,
+                &fullscreen_active_no_doc,
+            );
+        }
     });
     let properties_manager = tab_manager.clone();
-    let properties_fallback = initial.clone();
     properties_button.connect_clicked(move |_| {
-        dispatch_ui_command(
-            active_controller(&properties_manager, &properties_fallback),
-            UiCommand::ShowDocumentProperties,
-            None,
-        );
+        if let Some(controller) = active_controller(&properties_manager) {
+            dispatch_ui_command(controller, UiCommand::ShowDocumentProperties);
+        }
     });
     let presentation_manager = tab_manager.clone();
-    let presentation_fallback = initial.clone();
+    let presentation_window = window.clone();
+    let presentation_header = header.clone();
+    let presentation_menu_bar = menu_bar.clone();
+    let presentation_toolbar_host = toolbar_host.clone();
+    let presentation_active_no_doc = fullscreen_active.clone();
     presentation_button.connect_clicked(move |_| {
-        dispatch_ui_command(
-            active_controller(&presentation_manager, &presentation_fallback),
-            UiCommand::TogglePresentation,
-            None,
-        );
+        if let Some(controller) = active_controller(&presentation_manager) {
+            dispatch_ui_command(controller, UiCommand::TogglePresentation);
+        } else {
+            // Presentation without a document is just fullscreen.
+            crate::navigation::toggle_fullscreen_no_document(
+                &presentation_window,
+                &presentation_header,
+                &presentation_menu_bar,
+                &presentation_toolbar_host,
+                &presentation_active_no_doc,
+            );
+        }
     });
     open_button.connect_clicked({
-        let open_controller = open_controller.clone();
         let open_tab_manager = open_tab_manager.clone();
         let open_app = open_app.clone();
+        let open_sidebar_handle = sidebar_handle.clone();
+        let open_auxiliary_sidebar_handle = auxiliary_sidebar_handle.clone();
+        let open_presentation_sidebar_was_visible =
+            presentation_sidebar_was_visible.clone();
+        let open_presentation_aux_was_visible = presentation_aux_was_visible.clone();
         let open_window = open_window.clone();
+        let open_title = title.clone();
+        let open_print_button = print_button.clone();
+        let open_toolbar_host = toolbar_host.clone();
+        let open_search_host = search_host.clone();
+        let open_menu_bar = menu_bar.clone();
+        let open_header = header.clone();
         let last_directory = last_directory.clone();
         move |_| {
             show_open_dialog(
@@ -1042,23 +1117,27 @@ pub(crate) fn build_ui(app: &adw::Application) -> Option<Rc<ViewerController>> {
                     app: open_app.clone(),
                     window: open_window.clone(),
                     tab_manager: open_tab_manager.clone(),
-                    title_label: open_controller.title.clone(),
-                    print_button: open_controller.print_button.clone(),
-                    toolbar_host: open_controller.toolbar_host.clone(),
-                    search_host: open_controller.search_host.clone(),
-                    menu_bar: open_controller.menu_bar.clone(),
-                    header: open_controller.header.clone(),
+                    title_label: open_title.clone(),
+                    print_button: open_print_button.clone(),
+                    toolbar_host: open_toolbar_host.clone(),
+                    search_host: open_search_host.clone(),
+                    menu_bar: open_menu_bar.clone(),
+                    header: open_header.clone(),
+                    fullscreen_active: fullscreen_active.clone(),
+                    sidebar: open_sidebar_handle.clone(),
+                    auxiliary_sidebar: open_auxiliary_sidebar_handle.clone(),
+                    presentation_sidebar_was_visible:
+                        open_presentation_sidebar_was_visible.clone(),
+                    presentation_aux_was_visible: open_presentation_aux_was_visible.clone(),
                 },
-                open_controller.clone(),
+                active_controller(&open_tab_manager),
                 last_directory.clone(),
             );
         }
     });
     let close_tab_manager = tab_manager.clone();
-    let close_controller = initial.clone();
     window.connect_close_request(move |win| {
-        let has_open_documents = close_tab_manager.borrow().has_open_documents()
-            || close_controller.state.borrow().path.is_some();
+        let has_open_documents = close_tab_manager.borrow().has_open_documents();
         remember_resume_last_document(has_open_documents);
         let is_maximized = win.is_maximized();
         let is_fullscreen = win.is_fullscreen();
@@ -1093,6 +1172,11 @@ pub(crate) fn create_document_controller(
         search_host,
         menu_bar,
         header,
+        fullscreen_active,
+        sidebar,
+        auxiliary_sidebar,
+        presentation_sidebar_was_visible,
+        presentation_aux_was_visible,
     } = params;
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -1205,7 +1289,11 @@ pub(crate) fn create_document_controller(
     root.append(&status);
 
     let (search_sender, search_receiver) = std::sync::mpsc::channel();
-    let (search_progress_sender, search_progress_receiver) = std::sync::mpsc::sync_channel(1);
+    // B34: progress was dropped whenever the UI was slower than the
+    // search thread (capacity 1). Sixteen slots keep the progress
+    // messages flowing on long documents.
+    let (search_progress_sender, search_progress_receiver) =
+        std::sync::mpsc::sync_channel(16);
     let (page_sizes_sender, page_sizes_receiver) = std::sync::mpsc::channel();
 
     let controller = Rc::new(ViewerController {
@@ -1257,7 +1345,26 @@ pub(crate) fn create_document_controller(
         search_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         page_sizes_sender,
         page_sizes_receiver: Rc::new(RefCell::new(page_sizes_receiver)),
+        id: crate::app::next_controller_id(),
+        weak_self: RefCell::new(Weak::new()),
+        presentation_active: Rc::new(Cell::new(false)),
+        presentation_was_fullscreen: Rc::new(Cell::new(false)),
+        fullscreen_active,
+        sidebar,
+        auxiliary_sidebar,
+        presentation_sidebar_was_visible,
+        presentation_aux_was_visible,
+        poll_active: Rc::new(Cell::new(false)),
+        search_in_flight: Rc::new(Cell::new(0)),
+        page_sizes_in_flight: Rc::new(RefCell::new(None)),
+        worker_restarted_at: Rc::new(RefCell::new(None)),
+        pending_view: Rc::new(RefCell::new(None)),
+        search_debounce_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        spin_debounce_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     });
+    // B15: methods that only have `&self` re-arm the poll timer through
+    // this weak self-reference.
+    *controller.weak_self.borrow_mut() = Rc::downgrade(&controller);
 
     // Clicking the page must give the canvas keyboard focus: a focusable
     // DrawingArea only takes focus on click while nothing else has it, so
@@ -1268,9 +1375,39 @@ pub(crate) fn create_document_controller(
     // "reveal" the focused widget, jumping the view a page back — so the
     // scroll position is saved and restored around the focus grab.
     let focus_click = gtk::GestureClick::new();
+    // Listen to every button: the default only reports the primary
+    // button, so a secondary click never reached this handler.
+    focus_click.set_button(0);
     let focus_area = drawing_area.clone();
     let focus_scrolled = controller.scrolled.clone();
-    focus_click.connect_pressed(move |_, _, _, _| {
+    let focus_click_controller = Rc::downgrade(&controller);
+    focus_click.connect_pressed(move |gesture, _, _, _| {
+        // Presentation click-to-advance (M3): primary click goes to
+        // the next page, secondary click to the previous one.
+        if let Some(controller) = focus_click_controller.upgrade() {
+            if controller.presentation_active.get() {
+                match gesture.current_button() {
+                    // Read the page index first and let the borrow
+                    // drop: navigate_to borrows the state mutably,
+                    // and a borrow held in the call argument panics
+                    // (and aborts inside this GTK callback).
+                    1 => {
+                        let next = controller.state.borrow().page_index + 1;
+                        controller.navigate_to(next);
+                    }
+                    3 => {
+                        let previous = controller
+                            .state
+                            .borrow()
+                            .page_index
+                            .saturating_sub(1);
+                        controller.navigate_to(previous);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
         let adjustment = focus_scrolled.vadjustment();
         let value = adjustment.value();
         focus_area.grab_focus();
@@ -1684,11 +1821,17 @@ pub(crate) fn create_document_controller(
         let Some(keyboard_controller) = keyboard_controller.upgrade() else {
             return gtk::glib::Propagation::Proceed;
         };
-        if keyval == gtk::gdk::Key::Escape && keyboard_controller.window.is_fullscreen() {
-            let in_presentation_mode = !keyboard_controller.toolbar_host.is_visible()
-                && !keyboard_controller.menu_bar.is_visible()
-                && !keyboard_controller.status.is_visible();
-            if in_presentation_mode {
+        // B26: the app's own flag is the source of truth — the WM
+        // query alone is unreliable without a window manager — but
+        // keep it as an OR so Esc still exits a fullscreen the WM
+        // imposed on its own.
+        if keyval == gtk::gdk::Key::Escape
+            && (keyboard_controller.fullscreen_active.get()
+                || keyboard_controller.window.is_fullscreen())
+        {
+            // Presentation is explicit state now (B26/M3): the old
+            // code inferred it from which widgets were visible.
+            if keyboard_controller.presentation_active.get() {
                 keyboard_controller.toggle_presentation_mode();
             } else {
                 crate::navigation::toggle_fullscreen(&keyboard_controller);
@@ -1711,8 +1854,17 @@ pub(crate) fn create_document_controller(
                     search_host: keyboard_controller.search_host.clone(),
                     menu_bar: keyboard_controller.menu_bar.clone(),
                     header: keyboard_controller.header.clone(),
+                    fullscreen_active: keyboard_controller.fullscreen_active.clone(),
+                    sidebar: keyboard_controller.sidebar.clone(),
+                    auxiliary_sidebar: keyboard_controller.auxiliary_sidebar.clone(),
+                    presentation_sidebar_was_visible: keyboard_controller
+                        .presentation_sidebar_was_visible
+                        .clone(),
+                    presentation_aux_was_visible: keyboard_controller
+                        .presentation_aux_was_visible
+                        .clone(),
                 },
-                keyboard_controller.clone(),
+                Some(keyboard_controller.clone()),
                 last_directory.clone(),
             );
             return gtk::glib::Propagation::Stop;
@@ -1749,11 +1901,9 @@ pub(crate) fn create_document_controller(
         if spin_controller.suppress_spin_events.get() || !spin.is_sensitive() {
             return;
         }
-        let target_page = spin.value_as_int() - 1;
-        if target_page != spin_controller.state.borrow().page_index {
-            spin_controller.navigate_to(target_page);
-        }
-        spin_controller.notify_state_changed();
+        // B46: debounced — typing a page number navigates once, to
+        // the final value, instead of once per keystroke.
+        spin_controller.navigate_to_page_debounced(spin.value_as_int() - 1);
     });
     let zoom_out_controller = Rc::downgrade(&controller);
     zoom_out.connect_clicked(move |_| {
@@ -1785,7 +1935,8 @@ pub(crate) fn create_document_controller(
     search_case_sensitive.connect_toggled(move |_| {
         if let Some(controller) = case_search_controller.upgrade() {
             if !controller.search_entry.text().trim().is_empty() {
-                controller.search_current_page();
+                // B23: debounced — rapid toggles run one search.
+                controller.search_current_page_debounced();
             }
         }
     });
@@ -1793,7 +1944,8 @@ pub(crate) fn create_document_controller(
     search_whole_words.connect_toggled(move |_| {
         if let Some(controller) = whole_word_controller.upgrade() {
             if !controller.search_entry.text().trim().is_empty() {
-                controller.search_current_page();
+                // B23: debounced — rapid toggles run one search.
+                controller.search_current_page_debounced();
             }
         }
     });
@@ -1869,16 +2021,10 @@ pub(crate) fn create_document_controller(
         }
     });
 
-    let poll_controller = Rc::downgrade(&controller);
-    gtk4::glib::timeout_add_local(Duration::from_millis(16), move || {
-        if let Some(poll_controller) = poll_controller.upgrade() {
-            poll_controller.poll();
-            ControlFlow::Continue
-        } else {
-            ControlFlow::Break
-        }
-    });
-
+    // B15: no eternal 16 ms timer anymore. The poll loop is started on
+    // demand by `ViewerController::ensure_poll_running` whenever
+    // background work begins (render, search, print, page sizes) and
+    // stops itself when the controller goes idle.
     if let Some(path) = initial_path {
         controller.open_document(path);
     }

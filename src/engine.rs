@@ -3,6 +3,7 @@ use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib::translate::ToGlibPtr;
 use poppler::{Document, Page};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
@@ -79,15 +80,16 @@ where
     F: Fn() -> bool,
 {
     let document = load_document(path)?;
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let mut entries = Vec::new();
 
     unsafe {
-        let root = poppler::ffi::poppler_index_iter_new(document.to_glib_none().0);
+        let document_ptr = document.to_glib_none().0;
+        let root = poppler::ffi::poppler_index_iter_new(document_ptr);
         if root.is_null() {
             return Ok(entries);
         }
-        collect_outline_entries(root, 0, &mut entries, &is_cancelled);
+        collect_outline_entries(document_ptr, root, 0, &mut entries, &is_cancelled);
         poppler::ffi::poppler_index_iter_free(root);
     }
 
@@ -115,7 +117,7 @@ where
     F: Fn() -> bool,
 {
     let document = load_document(path)?;
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     if is_cancelled() {
         return Err("Thumbnail request was cancelled".into());
     }
@@ -155,23 +157,30 @@ where
     Ok(surface)
 }
 
+/// A pathological outline (deep nesting or tens of thousands of
+/// entries) must not recurse forever or grow the sidebar without bound
+/// (B31). Real documents nest a handful of levels; 64 is generous.
+const MAX_OUTLINE_DEPTH: u32 = 64;
+const MAX_OUTLINE_ENTRIES: usize = 10_000;
+
 unsafe fn collect_outline_entries(
+    document: *mut poppler::ffi::PopplerDocument,
     iter: *mut poppler::ffi::PopplerIndexIter,
     depth: u32,
     entries: &mut Vec<OutlineEntry>,
     is_cancelled: &impl Fn() -> bool,
 ) {
     loop {
-        if is_cancelled() {
+        if is_cancelled() || depth > MAX_OUTLINE_DEPTH || entries.len() >= MAX_OUTLINE_ENTRIES {
             break;
         }
-        if let Some(entry) = outline_entry_from_iter(iter, depth) {
+        if let Some(entry) = outline_entry_from_iter(document, iter, depth) {
             entries.push(entry);
         }
 
         let child = poppler::ffi::poppler_index_iter_get_child(iter);
         if !child.is_null() {
-            collect_outline_entries(child, depth + 1, entries, is_cancelled);
+            collect_outline_entries(document, child, depth + 1, entries, is_cancelled);
             poppler::ffi::poppler_index_iter_free(child);
         }
 
@@ -182,6 +191,7 @@ unsafe fn collect_outline_entries(
 }
 
 unsafe fn outline_entry_from_iter(
+    document: *mut poppler::ffi::PopplerDocument,
     iter: *mut poppler::ffi::PopplerIndexIter,
     depth: u32,
 ) -> Option<OutlineEntry> {
@@ -210,7 +220,27 @@ unsafe fn outline_entry_from_iter(
         if goto_dest.dest.is_null() {
             None
         } else {
-            Some(((*goto_dest.dest).page_num - 1).max(0))
+            let dest = &*goto_dest.dest;
+            // Named destinations carry no page number until resolved
+            // against the document: real-world PDFs (e.g. the
+            // Ghostscript docs) use them for the whole outline, and
+            // without this every entry pointed at page 1.
+            let page_num = if dest.type_ == poppler::ffi::POPPLER_DEST_NAMED
+                && !dest.named_dest.is_null()
+            {
+                let resolved =
+                    poppler::ffi::poppler_document_find_dest(document, dest.named_dest);
+                if resolved.is_null() {
+                    None
+                } else {
+                    let page_num = (*resolved).page_num;
+                    poppler::ffi::poppler_dest_free(resolved);
+                    Some(page_num)
+                }
+            } else {
+                Some(dest.page_num)
+            };
+            page_num.map(|page_num| (page_num - 1).max(0))
         }
     } else {
         None
@@ -232,10 +262,17 @@ pub fn find_text_in_page(path: &PathBuf, page_index: i32, query: &str) -> Result
     }
 
     let document = load_document(path)?;
+    // B1: `page()` and `find_text()` touch Poppler state and must run
+    // under the global lock, like every other Poppler call. The document
+    // is dropped while the guard is still held.
+    let _guard = crate::poppler_lock::lock();
     let page = document
         .page(page_index)
         .ok_or_else(|| format!("Page {} does not exist", page_index + 1))?;
-    Ok(page.find_text(trimmed).len())
+    let count = page.find_text(trimmed).len();
+    drop(page);
+    drop(document);
+    Ok(count)
 }
 
 #[allow(dead_code)]
@@ -250,14 +287,19 @@ pub fn find_text_rectangles_in_page(
     }
 
     let document = load_document(path)?;
+    // B1: see `find_text_in_page`.
+    let _guard = crate::poppler_lock::lock();
     let page = document
         .page(page_index)
         .ok_or_else(|| format!("Page {} does not exist", page_index + 1))?;
-    Ok(page
+    let rectangles = page
         .find_text(trimmed)
         .into_iter()
         .map(|rect| (rect.x1(), rect.y1(), rect.x2(), rect.y2()))
-        .collect())
+        .collect();
+    drop(page);
+    drop(document);
+    Ok(rectangles)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -295,7 +337,7 @@ where
     let document = load_document(path)?;
     let result = (|| {
         let page_count = {
-            let _guard = crate::poppler_lock::lock()?;
+            let _guard = crate::poppler_lock::lock();
             document.n_pages()
         };
         let mut matches = Vec::new();
@@ -307,7 +349,7 @@ where
                     truncated: false,
                 });
             }
-            let guard = crate::poppler_lock::lock()?;
+            let guard = crate::poppler_lock::lock();
             if let Some(page) = document.page(page_index) {
                 for rect in page.find_text_with_options(trimmed, options) {
                     if matches.len() == MAX_DOCUMENT_SEARCH_RESULTS {
@@ -326,7 +368,7 @@ where
         }
         Ok(DocumentSearchResult { matches, truncated })
     })();
-    let guard = crate::poppler_lock::lock()?;
+    let guard = crate::poppler_lock::lock();
     drop(document);
     drop(guard);
     result
@@ -341,7 +383,12 @@ struct PendingState {
 
 pub struct PdfRenderer {
     pending: Arc<(Mutex<PendingState>, Condvar)>,
-    responses: mpsc::Receiver<RenderResult>,
+    responses: RefCell<mpsc::Receiver<RenderResult>>,
+    /// The worker thread handle (B3): the old code discarded it, so a
+    /// dead worker failed silently and renders queued forever. Keeping
+    /// the handle lets the poll loop detect the death, warn the user
+    /// and restart the worker.
+    worker: RefCell<Option<thread::JoinHandle<()>>>,
     next_generation: AtomicU64,
 }
 
@@ -351,14 +398,61 @@ impl PdfRenderer {
         let (response_tx, responses) = mpsc::sync_channel(RESPONSE_CHANNEL_CAPACITY);
         let worker_pending = Arc::clone(&pending);
 
-        thread::Builder::new()
+        let worker = thread::Builder::new()
+            .name("gpdfview-renderer".into())
+            .spawn(move || render_worker(worker_pending, response_tx))?;
+        Ok(Self {
+            pending,
+            responses: RefCell::new(responses),
+            worker: RefCell::new(Some(worker)),
+            next_generation: AtomicU64::new(1),
+        })
+    }
+
+    /// True while the render worker thread is alive.
+    pub fn worker_alive(&self) -> bool {
+        self.worker
+            .borrow()
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    /// Restarts a dead worker with a fresh response channel, keeping the
+    /// pending queue: a request queued while the worker was dead is
+    /// picked up by the new one. Does nothing when the worker is alive,
+    /// and refuses when the renderer was shut down (the new worker
+    /// would exit immediately). The caller shows the error instead of
+    /// waiting forever for a render that will never come (B3).
+    pub fn restart_worker(&self) -> Result<(), String> {
+        if self.worker_alive() {
+            return Ok(());
+        }
+        let stopped = self
+            .pending
+            .0
+            .lock()
+            .map(|state| state.stopped)
+            .unwrap_or(false);
+        if stopped {
+            return Err("O renderizador foi encerrado.".to_string());
+        }
+        // Drop the finished handle so a second death is detected again.
+        self.worker.borrow_mut().take();
+        // The old receiver may hold stale results from the dead worker;
+        // the new channel starts clean.
+        let (response_tx, responses) = mpsc::sync_channel(RESPONSE_CHANNEL_CAPACITY);
+        *self.responses.borrow_mut() = responses;
+        let worker_pending = Arc::clone(&self.pending);
+        match thread::Builder::new()
             .name("gpdfview-renderer".into())
             .spawn(move || render_worker(worker_pending, response_tx))
-            .map(|_| Self {
-                pending,
-                responses,
-                next_generation: AtomicU64::new(1),
-            })
+        {
+            Ok(worker) => {
+                *self.worker.borrow_mut() = Some(worker);
+                Ok(())
+            }
+            Err(error) => Err(format!("Não foi possível reiniciar o renderizador: {error}")),
+        }
     }
 
     pub fn invalidate(&self) -> u64 {
@@ -458,7 +552,16 @@ impl PdfRenderer {
     }
 
     pub fn try_recv(&self) -> Result<RenderResult, mpsc::TryRecvError> {
-        self.responses.try_recv()
+        self.responses.borrow().try_recv()
+    }
+
+    /// Test-only: drops the response receiver the worker sends to, so
+    /// the worker's next send fails and it exits — the only way to make
+    /// a healthy worker die without shutting the renderer down.
+    #[cfg(test)]
+    pub fn disconnect_responses_for_test(&self) {
+        let (_, responses) = mpsc::sync_channel(RESPONSE_CHANNEL_CAPACITY);
+        *self.responses.borrow_mut() = responses;
     }
 }
 
@@ -486,7 +589,7 @@ pub(crate) fn effective_render_scale(
 /// out heterogeneous pages without assuming a uniform height (M1).
 pub(crate) fn document_page_sizes(path: &PathBuf) -> Result<Vec<(f64, f64)>, String> {
     let document = load_document(path)?;
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let page_count = document.n_pages();
     let mut sizes = Vec::with_capacity(page_count.max(0) as usize);
     for index in 0..page_count {
@@ -530,11 +633,17 @@ fn render_worker(
                 drop_document(&mut current_document);
                 return;
             }
-            state
+            // The wait loop above guarantees work exists; if the
+            // invariant ever breaks, loop back to waiting instead of
+            // killing the worker with a panic (B3).
+            let Some(request) = state
                 .request
                 .take()
                 .or_else(|| state.prefetches.pop_front())
-                .expect("render work checked above")
+            else {
+                continue;
+            };
+            request
         };
 
         let result = if current_path.as_ref() != Some(&request.path) {
@@ -543,10 +652,10 @@ fn render_worker(
                     current_path = Some(request.path.clone());
                     drop_document(&mut current_document);
                     current_document = Some(document);
-                    render_page(
-                        current_document.as_ref().expect("document was just loaded"),
-                        &request,
-                    )
+                    match current_document.as_ref() {
+                        Some(document) => render_page(document, &request),
+                        None => Err("PDF document is not open".to_string()),
+                    }
                 }
                 Err(message) => Err(message),
             }
@@ -594,7 +703,7 @@ fn drop_document(document: &mut Option<Document>) {
 
 fn load_document(path: &PathBuf) -> Result<Document, String> {
     validate_pdf_path(path)?;
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let file = gio::File::for_path(path);
     Document::from_file(&file.uri(), None).map_err(|error| error.to_string())
 }
@@ -627,9 +736,44 @@ pub(crate) fn validate_pdf_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a PDF's content before opening it (B10): the old
+/// `validate_pdf_path` only checked existence, extension and size, so
+/// a corrupt file was recorded in Recentes and only failed later, in
+/// the render worker, with a generic message. This checks the `%PDF`
+/// magic and parses the document once; encrypted files get a clear
+/// message instead of a cryptic render error (password support
+/// itself, B2/F1, is separate work).
+pub(crate) fn validate_pdf_content(path: &Path) -> Result<(), String> {
+    validate_pdf_path(path)?;
+    let mut header = [0u8; 5];
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("Não foi possível ler o PDF: {error}"))?;
+        file.read_exact(&mut header)
+            .map_err(|_| "O arquivo está vazio ou não é um PDF válido.".to_string())?;
+    }
+    if &header != b"%PDF-" {
+        return Err("O arquivo não é um PDF válido (não começa com %PDF-).".to_string());
+    }
+    match load_document(&path.to_path_buf()) {
+        Ok(_) => Ok(()),
+        Err(message) => {
+            let lower = message.to_lowercase();
+            if lower.contains("encrypt") || lower.contains("password") || lower.contains("senha") {
+                Err("Este PDF está protegido por senha. A abertura de PDFs com senha ainda não é suportada.".to_string())
+            } else {
+                Err(format!(
+                    "O arquivo não é um PDF válido ou está corrompido: {message}"
+                ))
+            }
+        }
+    }
+}
+
 pub fn document_properties(path: &PathBuf) -> Result<Vec<(String, String)>, String> {
     let document = load_document(path)?;
-    let guard = crate::poppler_lock::lock()?;
+    let guard = crate::poppler_lock::lock();
     let fallback_title = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -691,12 +835,8 @@ pub fn document_properties(path: &PathBuf) -> Result<Vec<(String, String)>, Stri
 }
 
 fn normalize_rotation(rotation: i32) -> i32 {
-    let normalized = rotation.rem_euclid(360);
-    if normalized == 360 {
-        0
-    } else {
-        normalized
-    }
+    // B53: `rem_euclid(360)` never returns 360, so the old branch was dead.
+    rotation.rem_euclid(360)
 }
 
 fn rotated_page_dimensions(width_points: f64, height_points: f64, rotation: i32) -> (f64, f64) {
@@ -707,7 +847,7 @@ fn rotated_page_dimensions(width_points: f64, height_points: f64, rotation: i32)
 }
 
 fn render_page(document: &Document, request: &RenderRequest) -> Result<RenderedPage, String> {
-    let _guard = crate::poppler_lock::lock()?;
+    let _guard = crate::poppler_lock::lock();
     let page_count = document.n_pages();
     // A saved page can exceed the new length if the document was replaced.
     let mut request = request.clone();
@@ -839,13 +979,99 @@ fn choose_render_scale(
 
 #[cfg(test)]
 mod tests {
-    use super::{PdfRenderer, RenderResult};
+    use super::{validate_pdf_content, PdfRenderer, RenderResult};
     use cairo::{Context, PdfSurface};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn validate_pdf_content_accepts_a_valid_pdf() {
+        let path = PathBuf::from("tests/fixtures/small.pdf");
+        assert!(validate_pdf_content(&path).is_ok());
+    }
+
+    #[test]
+    fn validate_pdf_content_rejects_a_corrupt_file() {
+        // B10: a file with a PDF extension but no %PDF magic is
+        // rejected before the tab is created or Recentes is written.
+        let directory = std::env::temp_dir().join(format!(
+            "gpdfview-validate-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&directory);
+        let path = directory.join("fake.pdf");
+        fs::write(&path, b"not a pdf at all").expect("write fake pdf");
+        let error = validate_pdf_content(&path).expect_err("corrupt file accepted");
+        assert!(
+            error.contains("não é um PDF válido"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// Minimal base64 decoder (standard alphabet), just enough to
+    /// materialize the text-encoded test fixtures.
+    fn decode_base64(input: &str) -> Vec<u8> {
+        fn value(byte: u8) -> Option<u8> {
+            match byte {
+                b'A'..=b'Z' => Some(byte - b'A'),
+                b'a'..=b'z' => Some(byte - b'a' + 26),
+                b'0'..=b'9' => Some(byte - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut nbits = 0;
+        for &byte in input.as_bytes() {
+            if byte == b'=' {
+                break;
+            }
+            let Some(v) = value(byte) else {
+                continue;
+            };
+            acc = (acc << 6) | u32::from(v);
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn validate_pdf_content_rejects_an_encrypted_pdf_with_a_clear_message() {
+        // B10 (password support itself, B2/F1, is separate work):
+        // an encrypted file must fail with the password message, not
+        // with a cryptic render error. Fixture: Standard handler,
+        // RC4 40-bit, user password "senha123" (pdftotext agrees:
+        // it fails without a password and extracts with -upw).
+        // The fixture lives as base64 text (encrypted.pdf.b64) so the
+        // repository stays free of binary fixtures; it is decoded to a
+        // temp file here, and the decoded bytes are the same PDF.
+        let directory = std::env::temp_dir().join(format!(
+            "gpdfview-validate-encrypted-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&directory);
+        let encoded =
+            fs::read_to_string("tests/fixtures/encrypted.pdf.b64").expect("read b64 fixture");
+        let path = directory.join("encrypted.pdf");
+        fs::write(&path, decode_base64(&encoded)).expect("write decoded fixture");
+        let error = validate_pdf_content(&path).expect_err("encrypted file accepted");
+        assert!(
+            error.contains("protegido por senha"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn thumbnail_dimensions_remain_bounded_for_giant_pages() {
@@ -856,6 +1082,93 @@ mod tests {
         }
         assert!(super::thumbnail_scale(f64::NAN, 100.0, 156).is_err());
         assert!(super::thumbnail_scale(100.0, 0.0, 156).is_err());
+    }
+
+#[test]
+fn outline_resolves_named_destinations_to_the_right_pages() {
+    // The Ghostscript docs use named destinations for the whole
+    // outline: without resolving them, every entry pointed at page 1.
+    let entries =
+        super::document_outline(&std::path::PathBuf::from("tests/fixtures/large-long.pdf"))
+            .expect("outline");
+    assert!(!entries.is_empty());
+    let page_of = |title: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.title == title)
+            .map(|entry| entry.page_index + 1)
+    };
+    assert_eq!(page_of("Introduction"), Some(7));
+    assert_eq!(page_of("News"), Some(11));
+    assert_eq!(page_of("Ghostscript Release Dates"), Some(13));
+    // No entry may point at page 1 except a genuine first-page one.
+    assert!(
+        entries.iter().filter(|entry| entry.page_index == 0).count() <= 1,
+        "outline entries unexpectedly point at page 1: {:?}",
+        entries.iter().filter(|entry| entry.page_index == 0).collect::<Vec<_>>()
+    );
+}
+
+    #[test]
+    fn dead_render_worker_is_detected_and_restarted() {
+        // B3: a dead worker used to fail silently. Kill it by closing
+        // its response channel, check the death is visible, restart it
+        // and prove the new worker renders again.
+        let renderer = PdfRenderer::new().expect("start renderer");
+        assert!(renderer.worker_alive());
+        renderer.disconnect_responses_for_test();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("small.pdf");
+        renderer.request(fixture.clone(), 0, 1.0, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while renderer.worker_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !renderer.worker_alive(),
+            "worker should have exited after its response channel closed"
+        );
+        renderer.restart_worker().expect("restart the worker");
+        assert!(renderer.worker_alive());
+        renderer.request(fixture, 0, 1.0, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match renderer.try_recv() {
+                Ok(RenderResult::Page(page)) => {
+                    assert_eq!(page.page_index, 0);
+                    assert!(page.width > 0 && page.height > 0);
+                    break;
+                }
+                Ok(RenderResult::Error(error)) => {
+                    panic!("render after restart failed: {}", error.message)
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no render result after restart within 10s"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("response channel disconnected after restart")
+                }
+            }
+        }
+        renderer.shutdown();
+    }
+
+    #[test]
+    fn restart_is_refused_after_shutdown() {
+        let renderer = PdfRenderer::new().expect("start renderer");
+        renderer.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while renderer.worker_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!renderer.worker_alive());
+        assert!(renderer.restart_worker().is_err());
     }
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
